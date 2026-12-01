@@ -78,36 +78,61 @@ MD_HD unsigned continuation_gap_sample(const M &m,double omega,double c,double s
   return 0;
 }
 
+// Keep the original visit order for deciding the first diagnostic when several
+// body-speed probes in a gap fail for different reasons.
+struct ContinuationProbe {double speed;int ordinal;};
+struct ContinuationEdges {ShapeSample lower,upper;};
+
 template<class M>
-MD_HD unsigned continuation_gaps(const M &m,double omega,double lower,double upper,
-    const double *lo,const double *hi,int nr,int K,const double *tx,const double *tn,
-    int nt,const double *seeds,unsigned long long &evals){
-  if(nr<1||nr>K)return P_AUDIT_FAILED;
-  if(nr==K)upper=hi[nr-1];
-  const double nlo=density_base(m,lower),nhi=density_base(m,upper);
-  for(int gap=0;gap<nr+(nr<K);++gap){
-    const double a=gap?hi[gap-1]:lower,b=gap<nr?lo[gap]:upper;
-    if(!(b>a))continue;
-    const auto sa=shape_evaluate(m,omega,a),sb=shape_evaluate(m,omega,b);evals+=2;
-    if(!shape_finite(sa)||!shape_finite(sb))return P_AUDIT_FAILED;
-    if(sa.f==0.||sb.f==0.){
-      const bool interior=(sa.f==0.&&a>lower)||(sb.f==0.&&b<upper);
-      return interior?P_AUDIT_FAILED|P_REVIEW:P_AUDIT_FAILED;
+MD_HD unsigned continuation_gap(const M &m,double omega,double lower,double upper,
+    const double *lo,const double *hi,int nr,int gap,const double *tx,const double *tn,
+    int nt,const double *seeds,double nlo,double nhi,const ContinuationProbe *probes,
+    int nprobes,unsigned long long &evals,const ContinuationEdges *edges=nullptr,const double *full_coords=nullptr,
+    unsigned long long *inverted=nullptr,unsigned long long *reused=nullptr){
+  const double a=gap?hi[gap-1]:lower,b=gap<nr?lo[gap]:upper;
+  if(!(b>a))return 0;
+  // A corrected window already evaluated the signed sample and its normalized
+  // shape at each boundary. Only the original search edges need a new sample.
+  const bool have_a=edges&&gap>0,have_b=edges&&gap<nr;
+  const auto sa=have_a?edges[gap-1].upper:shape_evaluate(m,omega,a);
+  const auto sb=have_b?edges[gap].lower:shape_evaluate(m,omega,b);
+  evals+=(!have_a)+(!have_b);
+  if(!shape_finite(sa)||!shape_finite(sb))return P_AUDIT_FAILED;
+  if(sa.f==0.||sb.f==0.){
+    const bool interior=(sa.f==0.&&a>lower)||(sb.f==0.&&b<upper);
+    return interior?P_AUDIT_FAILED|P_REVIEW:P_AUDIT_FAILED;
+  }
+  if((sa.f<0.)!=(sb.f<0.))return P_AUDIT_FAILED|P_REVIEW;
+  const double endpoint=fmin(fabs(sa.g),fabs(sb.g));
+  unsigned issue=continuation_gap_sample(m,omega,a+.5*(b-a),sa.f,endpoint,evals);
+  if(issue)return issue;
+  const double na=density_base(m,a),nb=density_base(m,b);
+  for(int n=1;n<32;++n){
+    double c;
+    const double target=nlo+(nhi-nlo)*n/32.;
+    if(nhi>nlo){
+      if(!(target>na&&target<nb))continue;
+      if(full_coords){c=full_coords[n-1];if(reused)++*reused;}
+      else{c=inverse_density(m,tx,tn,nt,target);if(inverted)++*inverted;}
+    }else c=lower+(upper-lower)*n/32.;
+    if(c>a&&c<b&&(issue=continuation_gap_sample(m,omega,c,sa.f,endpoint,evals)))return issue;
+  }
+  if(nprobes>=0){
+    int left=0,right=nprobes;
+    while(left<right){
+      const int mid=left+(right-left)/2;
+      if(probes[mid].speed<=a)left=mid+1;else right=mid;
     }
-    if((sa.f<0.)!=(sb.f<0.))return P_AUDIT_FAILED|P_REVIEW;
-    const double endpoint=fmin(fabs(sa.g),fabs(sb.g));
-    unsigned issue=continuation_gap_sample(m,omega,a+.5*(b-a),sa.f,endpoint,evals);
-    if(issue)return issue;
-    const double na=density_base(m,a),nb=density_base(m,b);
-    for(int n=1;n<32;++n){
-      double c;
-      const double target=nlo+(nhi-nlo)*n/32.;
-      if(nhi>nlo){
-        if(!(target>na&&target<nb))continue;
-        c=inverse_density(m,tx,tn,nt,target);
-      }else c=lower+(upper-lower)*n/32.;
-      if(c>a&&c<b&&(issue=continuation_gap_sample(m,omega,c,sa.f,endpoint,evals)))return issue;
+    unsigned first_issue=0;
+    int first_ordinal=6*m.L;
+    for(int i=left;i<nprobes&&probes[i].speed<b;++i){
+      if(probes[i].ordinal<first_ordinal){
+        issue=continuation_gap_sample(m,omega,probes[i].speed,sa.f,endpoint,evals);
+        if(issue){first_ordinal=probes[i].ordinal;first_issue=issue;}
+      }
     }
+    if(first_issue)return first_issue;
+  }else{
     for(int layer=0;layer<m.L;++layer)for(int body=0;body<2;++body){
       const double v=body?m.vs[layer]:m.vp[layer];
       for(int side=-1;side<=1;++side){
@@ -115,10 +140,10 @@ MD_HD unsigned continuation_gaps(const M &m,double omega,double lower,double upp
         if(c>a&&c<b&&(issue=continuation_gap_sample(m,omega,c,sa.f,endpoint,evals)))return issue;
       }
     }
-    for(int n=0;n<2;++n){
-      const double c=seeds[n];
-      if(c>a&&c<b&&(issue=continuation_gap_sample(m,omega,c,sa.f,endpoint,evals)))return issue;
-    }
+  }
+  for(int n=0;n<2;++n){
+    const double c=seeds[n];
+    if(c>a&&c<b&&(issue=continuation_gap_sample(m,omega,c,sa.f,endpoint,evals)))return issue;
   }
   return 0;
 }
@@ -167,46 +192,89 @@ MD_HD unsigned continuation_window(const M &m,double omega,double a,double b,dou
 }
 
 template<class M>
-MD_HD unsigned continuation_roots(const M &m,double omega,double dl,double dr,
-    double lower,double upper,const double *predicted,double *roots,int nr,int K,double tol,
-    double accept,double close_rtol,const double *tx,const double *tn,int nt,const double *seeds,
-    double *lo,double *hi,unsigned long long &evals,bool &audited){
-  audited=false;
+MD_HD unsigned continuation_root(const M &m,double omega,double dl,double dr,
+    double lower,double upper,const double *predicted,double disagreement,int j,int nr,
+    double tol,double root_tol,double accept,double first_level,double &root,
+    double &win_lo,double &win_hi,unsigned long long &evals,ContinuationEdges *edges=nullptr){
+  root=NAN;
+  const double c=predicted[j],cap=continuation_cap(predicted,j,nr,lower,upper);
+  double width=fmin(cap,fmax(16.*tol*c,fmax(2.*disagreement,.05*c*fmin(fabs(dl),fabs(dr)))));
+  double a=0.,b=0.,fa=0.,fb=0.;bool bracket=false;
+  for(int attempt=0;attempt<4;++attempt){
+    a=fmax(lower,c-width);b=fmin(upper,c+width);
+    if(edges){
+      edges->lower=shape_evaluate(m,omega,a);edges->upper=shape_evaluate(m,omega,b);
+      fa=edges->lower.f;fb=edges->upper.f;
+    }else{fa=evaluate(m,omega,a);fb=evaluate(m,omega,b);}
+    evals+=2;
+    if(isfinite(fa)&&isfinite(fb)&&fa!=0.&&fb!=0.&&((fa<0.)!=(fb<0.))){bracket=true;break;}
+    if(width>=cap)break;
+    width=fmin(cap,2.*width);
+  }
+  if(!bracket)return P_BRACKET;
+  int ev=0;root=refine_root(m,omega,a,b,fa,fb,root_tol,ev);evals+=ev;
+  if(!isfinite(root)||root<a||root>b)return P_CORRECTION;
+  if(accept<1.){
+    const double f=evaluate(m,omega,root);++evals;
+    if(!isfinite(f)||fabs(f)>accept)return P_CORRECTION;
+  }
+  win_lo=a;win_hi=b;
+  return continuation_window(m,omega,a,b,fa,fb,root,tol,first_level-j,evals);
+}
+
+template<class M>
+MD_HD bool continuation_close(double previous,double root,double close_rtol){
+  return root-previous<=close_rtol*fabs(root)||
+         (!std::is_same_v<M,Medium> && static_cast<float>(root)<=static_cast<float>(previous));
+}
+
+template<class M>
+MD_HD double continuation_root_tol(const M &m,double tol,bool love_phase_search){
+  if(!m.wave||!love_phase_search)return tol;
+  const double phase_tol=fmin(tol,1e-8);
+  if constexpr (std::is_same_v<M,Medium>)return phase_tol;
+  else return fmax(8.*FLT_EPSILON,phase_tol);
+}
+
+template<class M>
+MD_HD unsigned continuation_windows(const M &m,double omega,double dl,double dr,
+    double lower,double upper,const double *predicted,double *roots,int nr,double tol,
+    bool love_phase_search,double accept,double close_rtol,double *lo,double *hi,
+    unsigned long long &evals,ContinuationEdges *edges,unsigned long long *refinements=nullptr){
   double first_level=0.;
   if(m.wave){
     const double phase=love_phase(m,omega,lower);++evals;
-    if(!isfinite(phase)){audited=true;return P_AUDIT_FAILED;}
+    if(!isfinite(phase))return P_AUDIT_FAILED;
     first_level=floor(phase/(two_pi<double>()*.5));
   }
+  const double root_tol=continuation_root_tol(m,tol,love_phase_search);
   for(int j=0;j<nr;++j){
-    const double c=predicted[j],cap=continuation_cap(predicted,j,nr,lower,upper);
-    double width=fmin(cap,fmax(16.*tol*c,fmax(2.*roots[j],.05*c*fmin(fabs(dl),fabs(dr)))));
-    double a=0.,b=0.,fa=0.,fb=0.;bool bracket=false;
-    for(int attempt=0;attempt<4;++attempt){
-      a=fmax(lower,c-width);b=fmin(upper,c+width);
-      fa=evaluate(m,omega,a);fb=evaluate(m,omega,b);evals+=2;
-      if(isfinite(fa)&&isfinite(fb)&&fa!=0.&&fb!=0.&&((fa<0.)!=(fb<0.))){bracket=true;break;}
-      if(width>=cap)break;
-      width=fmin(cap,2.*width);
-    }
-    if(!bracket)return P_BRACKET;
-    int ev=0;const double root=refine_root(m,omega,a,b,fa,fb,tol,ev);evals+=ev;
-    if(!isfinite(root)||root<a||root>b)return P_CORRECTION;
-    if(j){
-      const double previous=roots[j-1];
-      if(root-previous<=close_rtol*fabs(root)||
-         (!std::is_same_v<M,Medium> && static_cast<float>(root)<=static_cast<float>(previous)))
-        return P_CORRECTION|P_REVIEW;
-    }
-    if(accept<1.){
-      const double f=evaluate(m,omega,root);++evals;
-      if(!isfinite(f)||fabs(f)>accept)return P_CORRECTION;
-    }
-    unsigned issue=continuation_window(m,omega,a,b,fa,fb,root,tol,first_level-j,evals);
-    if(issue){audited=true;return issue;}
-    lo[j]=a;hi[j]=b;roots[j]=root;
+    const double disagreement=roots[j];
+    unsigned issue=continuation_root(m,omega,dl,dr,lower,upper,predicted,disagreement,
+        j,nr,tol,root_tol,accept,first_level,roots[j],lo[j],hi[j],evals,edges+j);
+    // A missing bracket is the only exit before the call to refine_root.
+    if(refinements&&issue!=P_BRACKET)++*refinements;
+    if(j&&isfinite(roots[j])&&continuation_close<M>(roots[j-1],roots[j],close_rtol))
+      return P_CORRECTION|P_REVIEW;
+    if(issue)return issue;
   }
-  audited=true;
-  return continuation_gaps(m,omega,lower,upper,lo,hi,nr,K,tx,tn,nt,seeds,evals);
+  return 0;
+}
+
+template<class M>
+MD_HD unsigned continuation_gaps(const M &m,double omega,double lower,double upper,
+    const double *lo,const double *hi,int nr,int K,const double *tx,const double *tn,
+    int nt,const double *seeds,const ContinuationProbe *probes,int nprobes,unsigned long long &evals,
+    const ContinuationEdges *edges,unsigned long long *intervals=nullptr,const double *full_coords=nullptr,
+    unsigned long long *inverted=nullptr,unsigned long long *reused=nullptr){
+  if(nr==K)upper=hi[nr-1];
+  const double nlo=density_base(m,lower),nhi=density_base(m,upper);
+  for(int gap=0;gap<nr+(nr<K);++gap){
+    if(intervals&&(gap<nr?lo[gap]:upper)>(gap?hi[gap-1]:lower))++*intervals;
+    unsigned issue=continuation_gap(m,omega,lower,upper,lo,hi,nr,gap,tx,tn,nt,seeds,nlo,nhi,
+                                    probes,nprobes,evals,edges,nr<K?full_coords:nullptr,inverted,reused);
+    if(issue)return issue;
+  }
+  return 0;
 }
 } // namespace md

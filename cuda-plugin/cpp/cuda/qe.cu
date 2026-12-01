@@ -20,6 +20,15 @@
 #include "common/shape.hpp"
 #include "common/group_velocity.hpp"
 #include "common/continuation.hpp"
+#ifndef MD_LOCAL_FP64_POLISH
+#define MD_LOCAL_FP64_POLISH 1
+#endif
+#ifndef MD_SORTED_AUDIT_PROBES
+#define MD_SORTED_AUDIT_PROBES 1
+#endif
+#ifndef MD_COOPERATIVE_AUDIT
+#define MD_COOPERATIVE_AUDIT 1
+#endif
 #ifndef MD_DENSITY_TABLE
 #define MD_DENSITY_TABLE 1
 #endif
@@ -54,13 +63,19 @@ enum Stat { EVALS, EXTREMA, BRACKETS, ADAPT_OK, DENSE_OK, FAILED,
             CAPACITY_HITS, CUTOFFS, NONFINITES, REFINE_FAILURES, SEARCHES,
             ACCEPT_REJECTED, ANALYTIC_EMPTY, RANGE_EMPTY, VERIFICATIONS, CONFLICTS, CACHE_HITS, CACHE_MISSES,
             EARLY_ACCEPTS, VERIFICATION_SKIPPED, DENSE_COARSE_OK, DENSE_FINE_ESCALATED, TROUGH_RISKS,
-            SHAPE_ACCEPTED,SHAPE_SUBDIVISIONS,SHAPE_REUSED,SHAPE_DEPTH_LIMIT,SHAPE_WORK_LIMIT,LEGACY_FALLBACKS,LOVE_PHASE_OK,LOVE_PHASE_FALLBACK,FP64_REPAIRS,GROUP_EVALS,GROUP_INVALID,CONT_ANCHORS,CONT_ACCEPTED,CONT_FALLBACKS,CONT_AUDIT_FAILED,CONT_EVALS,CONT_CANDIDATES,GROUP_REUSED,CONT_DERIVATIVE_ROOTS,CONT_DERIVATIVE_EVALS,CONT_PRESCREEN_SKIPPED_ROOTS,AUTO_RELAXED_LEAVES,SHAPE_FRONTIER_OVERFLOWS,SHAPE_FRONTIER_RETRIES,SHAPE_FRONTIER_DISCARDED_EVALS,NSTATS };
+            SHAPE_ACCEPTED,SHAPE_SUBDIVISIONS,SHAPE_REUSED,SHAPE_DEPTH_LIMIT,SHAPE_WORK_LIMIT,LEGACY_FALLBACKS,LOVE_PHASE_OK,LOVE_PHASE_FALLBACK,FP64_REPAIRS,GROUP_EVALS,GROUP_INVALID,CONT_ANCHORS,CONT_ACCEPTED,CONT_FALLBACKS,CONT_AUDIT_FAILED,CONT_EVALS,CONT_CANDIDATES,GROUP_REUSED,CONT_DERIVATIVE_ROOTS,CONT_DERIVATIVE_EVALS,CONT_PRESCREEN_SKIPPED_ROOTS,AUTO_RELAXED_LEAVES,SHAPE_FRONTIER_OVERFLOWS,SHAPE_FRONTIER_RETRIES,SHAPE_FRONTIER_DISCARDED_EVALS,CONT_FP64_CHECKED,CONT_FP64_POLISHED,CONT_SUBWARP_TRACES,
+            CONT_WINDOW_EVALS,CONT_GAP_EVALS,CONT_CONFIRM_EVALS,CONT_CONFIRM_ACCEPT_EVALS,
+            CONT_WINDOW_REFINEMENTS,CONT_GAPS,CONT_LOCAL_FP64_POLISHED,CONT_EDGES_REUSED,CONT_DENSITY_INVERSIONS,CONT_DENSITY_REUSED,SPARSE_CHECKS,SPARSE_POLISHED,SPARSE_UNCONFIRMED,SPARSE_EVALS,NSTATS };
 const char *stat_names[NSTATS] = {
     "evaluations", "extrema_proposals", "brackets", "adaptive_converged",
     "dense_converged", "unconverged", "capacity_hits", "near_cutoff",
     "nonfinite", "refinement_failed", "searches", "rejected_f", "analytical_empty", "range_empty", "verification_traces", "family_conflicts", "cache_hits", "cache_misses",
     "early_accepts", "verification_skipped", "dense_coarse_accepted", "dense_fine_escalated", "trough_risks",
-    "shape_accepted","shape_subdivisions","shape_reused","shape_depth_limit","shape_work_limit","legacy_fallbacks","love_phase_accepted","love_phase_fallbacks","fp64_repair_traces","group_evaluations","group_invalid","continuation_anchor_traces","continuation_accepted","continuation_fallbacks","continuation_audit_failed","continuation_evaluations","continuation_candidates","group_reused","continuation_derivative_roots","continuation_derivative_evaluations","continuation_prescreen_skipped_roots","auto_relaxed_leaves","shape_frontier_overflows","shape_frontier_retries","shape_frontier_discarded_evaluations"};
+    "shape_accepted","shape_subdivisions","shape_reused","shape_depth_limit","shape_work_limit","legacy_fallbacks","love_phase_accepted","love_phase_fallbacks","fp64_repair_traces","group_evaluations","group_invalid","continuation_anchor_traces","continuation_accepted","continuation_fallbacks","continuation_audit_failed","continuation_evaluations","continuation_candidates","group_reused","continuation_derivative_roots","continuation_derivative_evaluations","continuation_prescreen_skipped_roots","auto_relaxed_leaves","shape_frontier_overflows","shape_frontier_retries","shape_frontier_discarded_evaluations","continuation_fp64_checked_roots","continuation_fp64_polished_roots","continuation_subwarp_traces",
+    "continuation_window_evaluations","continuation_gap_evaluations","continuation_fp64_confirmation_evaluations",
+    "continuation_confirm_output_evaluations","continuation_window_refinements","continuation_gap_intervals","continuation_fp64_local_polished_roots",
+    "continuation_window_endpoints_reused","continuation_density_inversions","continuation_density_coordinates_reused",
+    "sparse_fp64_checked_roots","sparse_fp64_polished_roots","sparse_fp64_unconfirmed_roots","sparse_fp64_evaluations"};
 
 struct Device {
   double *d, *a, *b, *r, *period, *bounds, *ia, *ib, *irho, *irho2, *tx, *tn, *seeds, *cache_x, *cache_y;
@@ -83,6 +98,7 @@ struct Device {
   unsigned *prediction_flags=nullptr,*group_flags=nullptr;
   double *slopes=nullptr,*group_output=nullptr;
   unsigned long long *stats;
+  bool reuse_window_edges=false, reuse_density=false, reduce_polishes=false;
   bool row_periods=false;
   __device__ double trace_period(int t,int nf) const {
     return period[row_periods?t:t%nf];
@@ -833,9 +849,51 @@ int env_integer(const char *name,int fallback,int low,int high){const char *v=st
 
 #include "cuda/continuation.cuh"
 
+// In the long-period tail, the independent FP32 recurrence can round away
+// several ppm for an otherwise isolated fundamental. Recheck only sparse
+// traces. The public-precision root stays unchanged on an inconclusive check.
+__global__ void confirm_sparse_fundamental(Device st,int traces,int L,int nf,int K,
+                                           int modes,double tol,double accept) {
+  const int t=blockIdx.x*blockDim.x+threadIdx.x;
+  if(t>=traces||st.count[t]<1||st.count[t]>2||st.level[t]<0||
+     (st.flags[t]&(UNCONVERGED|FP64_REPAIR)))return;
+  const int model=t/nf;
+  const size_t p=static_cast<size_t>(t)*K;
+  const size_t out=static_cast<size_t>(model)*modes*nf+t%nf;
+  const double root=st.output[out],reported=static_cast<float>(root);
+  if(!isfinite(reported)||reported<=0.||reported>=.99*st.b[(model+1)*L-1]||
+     group_close(st,t,0,K,reported))return;
+  const double radius=fmin(1e-4,4.*fmax(tol,8.*FLT_EPSILON))*reported;
+  const double lo=fmax(st.bounds[2*model],reported-radius);
+  double hi=fmin(st.bounds[2*model+1],reported+radius);
+  if(st.count[t]==2)hi=fmin(hi,.5*(reported+st.roots[p+1]));
+  if(!(lo<reported&&reported<hi))return;
+
+  const auto m=medium(st,model,L);
+  const double omega=md::two_pi<double>()/st.trace_period(t,nf);
+  unsigned long long evals=0;
+  unsigned polished=0;
+  double corrected=root;
+  const unsigned issue=confirm_float_rayleigh_root<true>(m,omega,lo,hi,tol,accept,
+                                                        corrected,evals,polished,nullptr);
+  atomicAdd(&st.stats[SPARSE_CHECKS],1ULL);
+  atomicAdd(&st.stats[SPARSE_EVALS],evals);
+  atomicAdd(&st.stats[EVALS],evals);
+  if(issue){atomicAdd(&st.stats[SPARSE_UNCONFIRMED],1ULL);return;}
+  if(!polished)return;
+  st.output[out]=corrected;
+  st.roots[p]=corrected;  // subsequent group derivatives use the same root.
+  st.flags[t]|=FP64_REPAIR;
+  atomicAdd(&st.stats[SPARSE_POLISHED],1ULL);
+  atomicAdd(&st.stats[FP64_REPAIRS],1ULL);
+}
+
 class Solver {
   Device st_{};
-  int B_,L_,nf_,modes_,K_,blocks_,device_=0,block_=256;
+  bool sparse_fp64_check_=false;
+  int B_,L_,nf_,modes_,K_,blocks_,subwarp_min_traces_,device_=0,block_=256;
+  bool request_window_edges_=false;
+  int compute_capability_=0,density_mode_=-1;
   bool single_precision_,group_velocity_,continuation_;
   double group_rtol_;
   int anchor_stride_;
@@ -942,13 +1000,74 @@ class Solver {
     else solve_active<FP32>(B,tol,accept,profile);
     if(continuing){
       measured("continuation_sources",profile,[&]{continuation_sources<<<(traces+127)/128,128,0,stream_>>>(st_,traces,K_);});
-      measured("continuation_derivatives",profile,[&]{anchor_slopes<<<(traces*K_+127)/128,128,0,stream_>>>(st_,traces,L_,nf_,K_,group_rtol_);});
+      measured("continuation_derivatives",profile,[&]{
+#if MD_COOPERATIVE_ANCHORS
+        zero(st_.next_n,sizeof(int));
+        measured("continuation_anchor_compact",profile,[&]{
+          compact_anchor_roots<<<traces,32,0,stream_>>>(st_,L_,nf_,K_);
+        });
+        measured("continuation_anchor_polish",profile,[&]{
+          polish_anchor_roots<<<(traces*K_+127)/128,128,0,stream_>>>(st_,nf_,L_,K_);
+        });
+        const int threads=std::min(128,32*((K_+7)/8));
+        const size_t shared=MD_TRACE_CONSTANTS?7*3*L_*sizeof(double):0;
+        measured("continuation_anchor_stencils",profile,[&]{
+          anchor_slopes<<<traces,threads,shared,stream_>>>(st_,L_,nf_,K_,group_rtol_);
+        });
+#else
+        serial_anchor_slopes<<<(traces*K_+127)/128,128,0,stream_>>>(st_,traces,L_,nf_,K_,group_rtol_);
+#endif
+      });
       zero(st_.queue_n,sizeof(int));zero(st_.cursor,sizeof(int));
       zero(st_.next_n,sizeof(int));
       measured("continuation_prepare",profile,[&]{continuation_prepare<<<(traces+127)/128,128,0,stream_>>>(st_,traces,nf_,K_,tol);});
       if(st_.continuation_constants)measured("continuation_constants",profile,[&]{continuation_constants<FP32><<<std::min(traces,blocks_),32,0,stream_>>>(st_,L_,nf_);});
-      measured("continuation_local_search",profile,[&]{continuation_correct<FP32><<<(traces+127)/128,128,0,stream_>>>(st_,traces,L_,nf_,K_,modes_,tol,accept);});
+      // The compact queue length is device-resident. Launch enough blocks for
+      // either routing outcome without synchronizing the stream with the host.
+      int correction_blocks=(traces+3)/4;
+      if(K_<=8)correction_blocks=std::max((traces+15)/16,std::min(correction_blocks,subwarp_min_traces_/4));
+      measured("continuation_local_search",profile,[&]{
+        const bool cooperative=MD_COOPERATIVE_AUDIT&&K_<=32;
+        if(cooperative||profile){
+          if(cooperative&&MD_SORTED_AUDIT_PROBES)measured("continuation_critical_probes",profile,[&]{
+            int width=1;
+            while(width<6*L_)width*=2;
+            continuation_sort_probes<<<B,128,2*width*sizeof(double),stream_>>>(st_,L_,nf_,K_);
+          });
+          measured("continuation_windows",profile,[&]{
+            if(st_.reuse_window_edges&&cooperative)continuation_correct<FP32,CorrectionStage::windows,true,false><<<correction_blocks,128,0,stream_>>>(
+                st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+            else continuation_correct<FP32,CorrectionStage::windows><<<correction_blocks,128,0,stream_>>>(
+                st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+          });
+          measured("continuation_gap_audit",profile,[&]{
+            if(cooperative)continuation_audit<FP32><<<traces,128,0,stream_>>>(st_,L_,nf_,K_);
+            else continuation_correct<FP32,CorrectionStage::serial_gaps><<<correction_blocks,128,0,stream_>>>(
+                st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+          });
+          if(cooperative&&FP32&&!st_.wave&&st_.continuation_constants&&accept>=1.){
+            measured("continuation_confirm_prepare",profile,[&]{
+              continuation_constants<false><<<std::min(traces,blocks_),32,0,stream_>>>(st_,L_,nf_);
+            });
+          }
+          measured("continuation_confirm_and_commit",profile,[&]{
+            if(st_.reduce_polishes)continuation_correct<FP32,CorrectionStage::finish,false,true><<<correction_blocks,128,0,stream_>>>(
+                st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+            else continuation_correct<FP32,CorrectionStage::finish><<<correction_blocks,128,0,stream_>>>(
+                st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+          });
+        }else{
+          continuation_correct<FP32><<<correction_blocks,128,0,stream_>>>(
+              st_,traces,L_,nf_,K_,modes_,tol,accept,subwarp_min_traces_);
+        }
+      });
       measured("continuation_fallback_search",profile,[&]{solve_active<FP32>(B,tol,accept,profile);});
+    }
+    if constexpr(FP32){
+      if(sparse_fp64_check_&&!continuing&&!st_.wave&&st_.accuracy!=0)
+        measured("sparse_fp64_check",profile,[&]{
+          confirm_sparse_fundamental<<<(traces+127)/128,128,0,stream_>>>(st_,traces,L_,nf_,K_,modes_,tol,accept);
+        });
     }
     if(group_velocity_)measured("group_velocity",profile,[&]{group_output<<<(traces*modes_+127)/128,128,0,stream_>>>(st_,traces,L_,nf_,K_,modes_,group_rtol_);});
     measured("final_statistics",profile,[&]{final_statistics<<<(traces+255)/256,256,0,stream_>>>(st_,traces);});
@@ -975,6 +1094,7 @@ class Solver {
     }
   }
  public:
+  void set_sparse_fp64_check(bool enabled){sparse_fp64_check_=enabled;}
   Solver(int B,int L,int nf,int modes,int accuracy,double period_threshold,double close_root_rtol,bool shape=false,double sampling_rtol=.001,int secular=0,int refinement=1,int love_phase=1,bool single_precision=false,bool group_velocity=false,double group_rtol=.001,bool continuation=false,int anchor_stride=4)
       :B_(B),L_(L),nf_(nf),modes_(modes),K_(modes+2),single_precision_(single_precision),group_velocity_(group_velocity),continuation_(continuation),group_rtol_(group_rtol),anchor_stride_(anchor_stride){
     if(B<1||L<1||nf<1||modes<1||L>256||modes>256)throw py::value_error("QE geometry requires B,nf,modes>=1, 1<=L<=256, modes<=256");
@@ -997,7 +1117,13 @@ class Solver {
     try{
       check(cudaStreamCreateWithFlags(&stream_,cudaStreamNonBlocking));
       block_=env_integer("MODISP_CUDA_BLOCK",shape?32:256,shape?32:128,256);if((shape?(block_!=32&&block_!=64&&block_!=128&&block_!=256):(block_!=128&&block_!=256)))throw std::invalid_argument(shape?"MODISP_CUDA_BLOCK must be 32, 64, 128 or 256":"MODISP_CUDA_BLOCK must be 128 or 256");
-      cudaDeviceProp prop;check(cudaGetDeviceProperties(&prop,device_));blocks_=env_integer("MODISP_CUDA_BLOCKS_PER_SM",shape?12:2,1,shape?16:8)*prop.multiProcessorCount;
+      cudaDeviceProp prop;check(cudaGetDeviceProperties(&prop,device_));
+      request_window_edges_=env_integer("MODISP_CUDA_WINDOW_EDGES",0,0,1);
+      density_mode_=env_integer("MODISP_CUDA_DENSITY_COORDS",-1,0,1);
+      st_.reduce_polishes=env_integer("MODISP_CUDA_REDUCE_POLISHES",0,0,1);
+      compute_capability_=10*prop.major+prop.minor;
+      subwarp_min_traces_=16*prop.multiProcessorCount;
+      blocks_=env_integer("MODISP_CUDA_BLOCKS_PER_SM",shape?12:2,1,shape?16:8)*prop.multiProcessorCount;
       if(single_precision_)set_shared_limits<true>(prop,shape);
       else set_shared_limits<false>(prop,shape);
       auto allocate=[&](auto *&ptr,size_t count){alloc(ptr,count);device_bytes_+=count*sizeof(*ptr);};
@@ -1090,6 +1216,10 @@ class Solver {
       py::gil_scoped_release release;auto t=profile?HostClock::now():HostClock::time_point{};
       std::memcpy(hd_,d.data(),n*8);std::memcpy(ha_,a.data(),n*8);std::memcpy(hb_,b.data(),n*8);std::memcpy(hr_,r.data(),n*8);std::memcpy(hp_,periods.data(),periods.size()*8);std::memcpy(hbound_,bounds.data(),2*B*8);
       if(profile)pack_s=host_seconds(t);
+      // Keep the original scalar Dunkin kernel on both validated architectures.
+      // Only SH has demonstrated bitwise-equivalent reuse in a single recurrence.
+      st_.reuse_density=density_mode_<0?wave==0:density_mode_!=0;
+      st_.reuse_window_edges=request_window_edges_&&wave==1&&(compute_capability_==80||compute_capability_==120);
       st_.row_periods=per_row;st_.wave=wave;st_.automatic=automatic;st_.canonical_lower=single_precision_&&automatic&&canonical_lower;st_.guarded=0;st_.profile=profile;event_index_=0;
       if(single_precision_)enqueue<true>(B,tol,accept,profile);
       else enqueue<false>(B,tol,accept,profile);
@@ -1105,13 +1235,14 @@ class Solver {
       if(profile)unpack_s=host_seconds(t);
     }
     py::dict stats;
-    for(int i=0;i<NSTATS;++i)if(i<CACHE_HITS||profile||i>=EARLY_ACCEPTS)stats[stat_names[i]]=hs_[i];
+    for(int i=0;i<NSTATS;++i)if(profile||i==CONT_LOCAL_FP64_POLISHED||((i<CACHE_HITS||i>=EARLY_ACCEPTS)&&i<CONT_WINDOW_EVALS))stats[stat_names[i]]=hs_[i];
     stats["evaluations"]=hs_[EVALS]+hs_[GROUP_EVALS]+hs_[CONT_EVALS];
     stats["strategy"]="qe_adaptive";stats["capacity"]=CAP;stats["density_table_knots"]=129;stats["cache_capacity"]=CACHE;
     stats["dense_tile"]=st_.accuracy==0?st_.dense_tile:256;
     stats["accuracy"]=md::accuracy_name(static_cast<md::Accuracy>(st_.accuracy));
     stats["period_threshold"]=st_.period_threshold;stats["sampling_capacity"]=CAP;
     stats["dense_floor4"]=st_.dense_floor4;stats["dense_floor5"]=st_.dense_floor5;
+    if(profile&&continuation_)stats["continuation_window_endpoint_cache_enabled"]=bool(st_.reuse_window_edges&&MD_COOPERATIVE_AUDIT&&K_<=32);
     stats["pinned_host_bytes"]=host_bytes_;stats["device_workspace_bytes"]=device_bytes_;
     if(profile){py::dict timing;for(size_t i=0;i<event_index_;++i){float ms=0.;check(cudaEventElapsedTime(&ms,events_[i].begin,events_[i].end));py::str key(events_[i].name);double prev=timing.contains(key)?timing[key].cast<double>():0.;timing[key]=prev+ms*.001;}
       timing["host_pack"]=pack_s;timing["host_unpack"]=unpack_s;stats["timings_s"]=timing;py::list activity;for(int j=0;j<14;++j)activity.append(hactivity_[j]);stats["active_traces_by_stage"]=activity;}
@@ -1164,6 +1295,7 @@ void bind_qe(py::module_ &m) {
   },py::arg("L"),py::arg("accuracy")=0,py::arg("shape")=false,py::arg("single_precision")=false);
   py::class_<qe::Solver>(m,"QeSolver")
     .def(py::init<int,int,int,int,int,double,double,bool,double,int,int,int,bool,bool,double,bool,int>(),py::arg("B"),py::arg("L"),py::arg("nf"),py::arg("nmodes"),py::arg("accuracy")=0,py::arg("period_threshold")=0.,py::arg("close_root_rtol")=.005,py::arg("shape")=false,py::arg("sampling_rtol")=.001,py::arg("secular")=0,py::arg("refinement")=1,py::arg("love_phase")=1,py::arg("single_precision")=false,py::arg("group_velocity")=false,py::arg("group_rtol")=.001,py::arg("continuation")=false,py::arg("anchor_stride")=4)
+    .def("set_sparse_fp64_check",&qe::Solver::set_sparse_fp64_check,py::arg("enabled"))
     .def("run",&qe::Solver::run,py::arg("thickness"),py::arg("vp"),py::arg("vs"),py::arg("rho"),
          py::arg("periods"),py::arg("bounds"),py::arg("c_tol_rel")=1e-6,py::arg("f_accept")=1.0,py::arg("wave")=0,py::arg("automatic")=false,py::arg("profile")=false,py::arg("canonical_lower")=false)
     .def("close",&qe::Solver::close);

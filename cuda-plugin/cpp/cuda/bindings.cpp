@@ -5,6 +5,8 @@
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
+#include <cuda_runtime_api.h>
+#include <stdexcept>
 #include <cstring>
 #include <string>
 
@@ -339,17 +341,32 @@ class Refine {
 
 }  // namespace
 
+void bind_eigenfunctions(py::module_ &);
+void bind_phase_kernels(py::module_ &);
 PYBIND11_MODULE(_cuda, m) {
-  m.attr("ABI_VERSION")=9;
-  m.attr("VERSION")="0.5.0";
+  m.attr("ABI_VERSION")=11;
+  m.attr("VERSION")="0.6.0.dev3";
   bind_qe(m);
   bind_review_groups(m);
+  bind_eigenfunctions(m);
+  bind_phase_kernels(m);
   m.doc() = "CUDA kernels for GPU-accelerated surface-wave dispersion forward "
             "modeling. Low-level stage interface; the public API is in "
             "modisp.__init__.";
   py::tuple stat_names(kStatCount);
   for (int i = 0; i < kStatCount; ++i) stat_names[i] = py::str(kStatNames[i]);
   m.attr("STAT_NAMES") = stat_names;
+
+  m.def("_frequency_hardware", [](int device) {
+    auto attribute = [device](cudaDeviceAttr field) {
+      int value = 0;
+      const auto error = cudaDeviceGetAttribute(&value, field, device);
+      if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+      return value;
+    };
+    return py::make_tuple(attribute(cudaDevAttrMultiProcessorCount),
+                          attribute(cudaDevAttrSingleToDoublePrecisionPerfRatio));
+  }, py::arg("device"));
 
   m.def("device_name", []() {
     const char *n = md_cuda_device_name();

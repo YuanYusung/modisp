@@ -29,3 +29,13 @@ research/
 wheelhouse/
 release/
 .bench/
+!cuda-plugin/cpp/common/phase_kernels.hpp
+!cuda-plugin/cpp/common/phase_kernel_bindings.hpp
+!cuda-plugin/cpp/common/eigenfunctions.hpp
+!cuda-plugin/cpp/common/eigenfunctions_bind.hpp
+!cuda-plugin/cpp/common/mode_order.hpp
+!cuda-plugin/cpp/cpu/phase_kernels.cpp
+!cuda-plugin/cpp/cpu/eigenfunctions.cpp
+!cuda-plugin/cpp/cuda/phase_kernels.cu
+!cuda-plugin/cpp/cuda/eigenfunctions.cu
+!cuda-plugin/cpp/cuda/continuation_audit.cuh

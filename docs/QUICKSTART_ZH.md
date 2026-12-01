@@ -6,7 +6,7 @@ P–SV/Scholte 型根及 Love 多模态相速度。
 ## 安装
 
 ```sh
-python -m pip install /path/to/modisp-0.5.0-<匹配标签>.whl
+python -m pip install /path/to/modisp-0.6.0.dev3-<匹配标签>.whl
 modisp doctor
 ```
 
@@ -14,7 +14,7 @@ CPU 使用不需要 CUDA。有 NVIDIA GPU 时，再安装版本完全一致的
 `modisp_cuda12` wheel。离线安装：
 
 ```sh
-python -m pip install --no-index --find-links /path/to/wheelhouse 'modisp[cuda12]==0.5.0'
+python -m pip install --no-index --find-links /path/to/wheelhouse 'modisp[cuda12]==0.6.0.dev3'
 ```
 
 从源码安装使用 `python -m pip install <CPU源码包.tar.gz>`，需要 C++17
@@ -118,7 +118,7 @@ with Solver(backend="auto", accuracy="balanced", close_root_rtol=0.005) as solve
 FP64 复核，`TRACE_FP64_REPAIR` 和 `stats()["fp64_repair_traces"]` 记录
 复核情况。精度选项与 `auto`、`high`、`balanced`、`fast` 预设分别设置。
 
-## 群速度与跨频率预测（0.5.0）
+## 群速度与跨频率预测
 
 ```python
 with Solver(backend="cuda", group_velocity=True, group_rtol=1e-3,
@@ -138,11 +138,11 @@ CUDA 的 FP32 high 路径保留整批周期，以维持原有的复核预算。
 `group_velocity_flags` 使用 `GroupVelocityFlag`，涵盖缺根、精修失败、
 导数不稳定、病态条件、近根和非有限值。未启用时群速度相关数组为 `None`。
 
-预测模式在 CPU 和 CUDA 的 balanced/fast、自适应搜索且至少八个不同周期时启用。
+沿拓要求 CPU 或 CUDA 上至少八个不同周期，且网格中能构成含内部目标的双锚点区间。
 内部排序去重后恢复全部输出的输入顺序。high 或较小周期网格保留
 独立搜索并记录原因。锚点全局搜索，中间周期局部预测；不安全时回退全局。
 局部接受带 `TRACE_CONTINUATION_APPROXIMATE=65536`，粗域审查不构成
-根完整性或物理分支身份的证明。两项功能默认关闭，可分别使用。
+根完整性或物理分支身份的证明。默认自动选取搜索路径，群速度按需开启。
 详见[算法与标志说明](GROUP_CONTINUATION_0_5_0.md)。
 
 ## 诊断和编号
@@ -162,7 +162,7 @@ CUDA 的 FP32 high 路径保留整批周期，以维持原有的复核预算。
 | 1024 | 采样族结果出现分歧；结合最终状态判断 |
 | 8192 | 形状搜索回退到对应的 0.3.0 路径 |
 
-根按每个周期的相速度升序编号，不追踪跨周期物理分支。显式 `cmin/cmax`
+`result.mode` 表示每个周期按相速度升序排列的数组槽位。`identify_modes=True` 可另外输出物理阶次和跨周期分支。显式 `cmin/cmax`
 会裁切搜索谱，此时模式 0 仅表示窗口内首根。`root_count` 至多计入请求模态
 加 2 个保护根。`search_level=3` 表示自适应检查通过，5 表示密集回退通过，
 -3 表示 Love 根族解析为空，-4 表示显式窗口与搜索域不相交。
@@ -179,4 +179,27 @@ modisp doctor
 NPZ 输出保留速度、mask、状态、标志、搜索范围和实际后端。未收敛时退出码
 为 2，文件仍完整写出。完整参数说明见 [Python API](API.md)。
 
-自动档、balanced 和 fast 默认按升序比较互异周期上同阶相速度。中心根缺失或超出两侧包络 5% 时，仅复核受影响的模型和周期。CUDA FP32 还检查相邻根间距是否小于等于 16 ULP。结果的 `continuity_flags[B,T]` 通过 `ContinuityFlag.REVIEWED`、`REPAIRED`、`UNRESOLVED`、`NO_BILATERAL` 等位记录证据。端点和持续多个周期的漏支可能逃过筛查。可用 `Solver(continuity_check=False)` 或 CLI 的 `--no-continuity-check` 关闭默认筛查。
+自动档、balanced 和 fast 默认按升序比较互异周期上同阶相速度。中心根缺失或超出两侧包络 5% 时，仅复核受影响的模型和周期。首末周期还用相邻两个内侧周期做单侧外推，将异常端点交给独立求解复核。CUDA FP32 还检查相邻根间距是否小于等于 16 ULP。结果的 `continuity_flags[B,T]` 通过 `ContinuityFlag.REVIEWED`、`REPAIRED`、`UNRESOLVED`、`NO_BILATERAL` 等位记录证据。端点和持续多个周期的漏支可能逃过筛查。可用 `Solver(continuity_check=False)` 或 CLI 的 `--no-continuity-check` 关闭默认筛查。
+
+## 相速度灵敏核、本征函数与模态识别
+
+默认的 `frequency_strategy="auto"` 会为每次求解选择逐频或双锚点沿拓。CPU 参考周期疏密、层数和波型，CUDA 还参考本次分块实际可容纳的模型数及所选设备的双精度吞吐能力。使用 `result.frequency_strategy_used` 和 `result.frequency_strategy_reason` 查看选择。若需固定路径，可指定 `"independent"` 或 `"anchor_continuation"`。
+下面只求 Vs 和密度的层核，同时在指定深度取本征函数并识别模态。
+
+```python
+from modisp import dispersion
+
+r = dispersion(model, periods, nmodes=3, backend="cpu",
+               phase_kernels=("vs", "rho"), depths=[0., 0.1, 1.],
+               identify_modes=True)
+vs_kernel = r.phase_kernels["vs"][0, 0]          # [周期, 层]
+valid = r.phase_kernel_valid["vs"][0, 0]
+uz = r.eigenfunctions["uz"][0, 0]               # [周期, 深度]
+order, track = r.mode_order[0], r.branch_id[0]
+```
+
+层核是固定周期的绝对偏导。模型以 km、km/s 和 g/cm³ 输入。本征函数包含水层和
+半空间的质量归一化，界面采样取下侧。近交叉时物理阶次与振型分支可分别变化；
+未知编号为 −1，可用 `branch_flags` 和 `branch_match_score` 了解判定依据。
+
+输出和诊断字段见 [API 说明](API.md#phase-kernels-eigenfunctions-and-mode-identification)。

@@ -442,7 +442,11 @@ class Solver:
                                  nmodes=nmodes,wave=wave,wet=bool(np.any(b[:,0]==0.)),
                                  group_velocity=self.group_velocity,anchor_stride=self.anchor_stride)
                     if backend=="cpu":
-                        continuation,frequency_reason=choose_cpu(**options)
+                        if (self._auto_sampling and self.cmin is None and self.cmax is None
+                                and _cpu.graded_profiles(h,a,b,r,float(unique_periods[0]))):
+                            continuation,frequency_reason=False,"CPU independent search on graded solid profiles"
+                        else:
+                            continuation,frequency_reason=choose_cpu(**options)
                     else:
                         sm_count,fp_ratio=self._cuda_frequency_hardware()
                         continuation,frequency_reason=choose_cuda(**options,precision=self.precision,
@@ -458,10 +462,16 @@ class Solver:
             inverse=None  # Independent all-unique grids keep their native order.
         frequency_used="anchor_continuation" if continuation else "independent"
         if _owner is not None and _owner._engine is not None:
-            if budget-_reserved >= fixed+cost:
+            review_rows = 1
+            if backend == "cuda" and _row_periods is not None and _owner.precision == "float64":
+                # Each compact row supplies one model-period trace. If keeping
+                # the completed phase engine would starve a wave of GPU blocks,
+                # reuse its workspace for this review instead.
+                sm_count, _ = _owner._cuda_frequency_hardware()
+                review_rows = min(B, self.chunk_size or B, max(1, sm_count))
+            if budget-_reserved >= fixed+review_rows*cost:
                 budget-=_reserved
             else:
-                # Share the caller's native workspace budget with compact FP64 review.
                 _owner._release_engine()
         cache_anchors=anchor_workspace>0 and fixed+cost+anchor_workspace<=budget
         if cache_anchors:
@@ -549,6 +559,12 @@ class Solver:
                 elif k in ("density_table_knots","cache_capacity","pinned_host_bytes","device_workspace_bytes","sampling_capacity","dense_floor4","dense_floor5","dense_tile"):stats[k]=int(v)
                 elif isinstance(v,(int,np.integer)) and k not in ("threads","capacity"):stats[k]=stats.get(k,0)+int(v)
             chunks+=1
+        review_options = {}
+        if backend=="cpu" and stats.get("graded_shape_conflicts",0):
+            witness_failures = levels == -5
+            if witness_failures.any():
+                levels[witness_failures] = -1
+                review_options["witness_failures"] = witness_failures
         continuity_flags = None
         if self.accuracy in _APPROXIMATE_ACCURACIES and (self.continuity_check or continuation or self.accuracy=="auto"):
             stage=time.perf_counter() if self.profile else 0.
@@ -564,7 +580,7 @@ class Solver:
                          continuity_verifier_allocations=0,continuity_verifier_reuses=0)
             if suspect:
                 _continuity.review(self,backend,(h,a,b,r),per,wave,bounds,velocity,flags,levels,counts,
-                                   group_velocity,group_flags,continuity_flags,stats,fixed+capacity*cost)
+                                   group_velocity,group_flags,continuity_flags,stats,fixed+capacity*cost,**review_options)
             if self.profile:
                 timings["continuity"]=time.perf_counter()-stage
                 for name in ("continuity_love_short_count","continuity_local_review","continuity_full_review","continuity_mixed_review"):

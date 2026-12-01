@@ -12,6 +12,9 @@ cases cover solid P-SV, surface-water/Scholte, Love and a 70-layer model.
 `manifest.json` records the source package/extension hashes and per-case hashes.
 No field observation or third-party model data is included.
 
+`graded_rayleigh_witness.npz` is a synthetic graded profile used to check that
+the fallback preserves two nearby Rayleigh roots.
+
 Some continuation tests use optional local Rayleigh regression fixtures.
 Put these files in this directory to run their corresponding tests.
 

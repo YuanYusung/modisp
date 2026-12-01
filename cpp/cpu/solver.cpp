@@ -72,9 +72,53 @@ struct Model {
   md::Medium view;
   std::vector<double> ia,ib,irho,irho2,tx,tn,sx;
   std::vector<md::ContinuationProbe> audit_probes;
-  double seed,water_seed;
-  bool sh_guide;
+  double seed,water_seed,anchor;
+  bool sh_guide,graded;
 };
+// In finely sampled profiles most material velocities are interior points on
+// a smooth gradient. Keep the full grid for abrupt contrasts, repeated
+// waveguides, and layers thicker than half a shear wavelength.
+bool graded_profile(const double *h,const double *vp,const double *vs,const double *rho,
+                    int layers,double shortest_period){
+  if(layers<32||vs[0]<=0.||!(shortest_period>0.))return false;
+  for(int j=0;j<layers-1;++j)if(h[j]>.5*shortest_period*vs[j])return false;
+  for(const double *values:{vp,vs,rho}){
+    int previous=0,turns=0;
+    for(int j=1;j<layers;++j){
+      if(values[j]>1.25*values[j-1]||values[j-1]>1.25*values[j])return false;
+      const int direction=(values[j]>values[j-1])-(values[j]<values[j-1]);
+      if(direction){
+        if(previous&&previous!=direction&&++turns>2)return false;
+        previous=direction;
+      }
+    }
+  }
+  return true;
+}
+
+template<class Add>
+void shape_seeds(const Model &model,double lo,double hi,bool graded,bool high,Add add){
+  auto seed=[&](double c){if(c>lo&&c<hi&&std::isfinite(c))add(c);};
+  const auto &m=model.view;
+  const double anchor_hi=std::nextafter(m.vs[m.L-1],0.);
+  const double origin=std::log(model.anchor),span=std::log(anchor_hi)-origin;
+  const int cells=graded?8:128;
+  for(int j=1;j<cells;++j)seed(std::exp(origin+span*j/cells));
+  const int first=m.wave&&m.vs[0]==0.?1:0;
+  for(int j=first;j<m.L;++j)for(const double *velocity:{m.vp,m.vs}){
+    const double v=velocity[j];
+    if(graded&&j>0&&j<m.L-1){
+      // Retain turning points, including endpoints of a flat run.
+      const double before=v-velocity[j-1],after=velocity[j+1]-v;
+      if(before*after>0.||(before==0.&&after==0.))continue;
+    }
+    for(int side=-1;side<=1;++side)seed(v*(1.+side*1e-7));
+  }
+  seed(model.seed);seed(.9*model.seed);seed(model.water_seed);seed(.9*model.water_seed);
+  if(high)for(double v:{model.seed,model.water_seed})for(double gap:{1e-7,1e-6,1e-5,1e-4,1e-3}){
+    seed(v*(1.-gap));seed(v*(1.+gap));
+  }
+}
 struct BracketRoot { double lo,hi,root; };
 struct Scratch {
   std::vector<BracketRoot> refined;
@@ -83,7 +127,7 @@ struct Scratch {
   int dense_cells=0;
   unsigned long long dense_cache_hits=0;
   unsigned long long refinement_cache_hits=0;
-  unsigned long long auto_relaxed_leaves=0;
+  unsigned long long auto_relaxed_leaves=0,graded_searches=0,graded_retries=0,graded_conflicts=0;
   int refinement_cache_limit=0;
   std::vector<Point> points,extra,cache,merged;
   std::vector<double> roots,previous,coarse,full,guarded,ka,kb,gammk;
@@ -157,9 +201,40 @@ void group_window(const double *roots,int nr,int j,double lower,double upper,dou
   flag=close?md::GROUP_CLOSE_ROOT:0u;
 }
 
+// Each integer multiple of pi crossed by the unwrapped SH phase labels one
+// mode. Once a bracket spans just that multiple, the cheaper signed SH
+// recurrence can finish the root to full precision.
+bool graded_love_roots(const md::Medium &m,double omega,double lo,double hi,int K,
+                       double tol,double *roots,int &nr,int &evals){
+  const double pi=.5*md::two_pi<double>();
+  const double pl=md::love_phase(m,omega,lo),ph=md::love_phase(m,omega,hi);
+  evals+=2;nr=0;
+  if(!std::isfinite(pl)||!std::isfinite(ph)||pl<ph||std::fabs(pl)>1048576.||std::fabs(ph)>1048576.)return false;
+  for(int n=static_cast<int>(std::floor(pl/pi));n*pi>ph&&nr<K;--n){
+    double a=lo,b=hi,pa=pl,pb=ph;
+    const double target=n*pi;
+    for(int iteration=0;pa>=target+pi||pb<=target-pi;++iteration){
+      if(iteration==64)return false;
+      const double mid=a+.5*(b-a);
+      if(!(a<mid&&mid<b))return false;
+      const double pm=md::love_phase(m,omega,mid);++evals;
+      if(!std::isfinite(pm)||pm>pa||pm<pb)return false;
+      if(pm>=target){a=mid;pa=pm;}else{b=mid;pb=pm;}
+    }
+    const double fa=md::evaluate(m,omega,a),fb=md::evaluate(m,omega,b);evals+=2;
+    if(!std::isfinite(fa)||!std::isfinite(fb)||(fa!=0.&&fb!=0.&&std::signbit(fa)==std::signbit(fb)))
+      return false;
+    if(md::ambiguous_sh_cutoff(m,b,fb))return false;
+    const double c=md::refine_root(m,omega,a,b,fa,fb,std::min(1e-8,tol),evals);
+    if(!std::isfinite(c)||c<a||c>b||(nr&&c<=roots[nr-1]))return false;
+    roots[nr++]=c;
+  }
+  return true;
+}
+
 void unique_points(std::vector<Point> &p);
-bool collect_roots(const md::Medium &,double,Scratch &,int,double,bool,bool);
-bool search_shape(const Model &model,double period,double lo,double hi,int K,double tol,double eta,Scratch &w,unsigned &flags){
+bool collect_roots(const md::Medium &,double,Scratch &,int,double,bool,bool,std::vector<double>* = nullptr);
+bool search_shape(const Model &model,double period,double lo,double hi,int K,double tol,double eta,Scratch &w,unsigned &flags,bool full_retry=false,std::vector<double>* witnesses=nullptr){
   const auto &m=w.medium;const double omega=md::two_pi<double>()/period;
   const bool exact=w.policy.accuracy==md::Accuracy::High;
   const double epsilon=exact?.015625:.25;
@@ -174,12 +249,21 @@ bool search_shape(const Model &model,double period,double lo,double hi,int K,dou
   const double stop=nhi,covered=hi;
   int work=0;
   auto sample=[&](double c){++w.stats[0];++work;if(!w.profile)return md::shape_evaluate(m,omega,c);const auto t=Clock::now();auto s=md::shape_evaluate(m,omega,c);w.sample_s+=seconds(t);return s;};
+  // A difficult graded trace can reuse already budgeted worker storage to
+  // replay every original shape seed, without enlarging the model workspace.
+  if(full_retry){
+    w.extra.clear();w.extra.emplace_back(lo,0.);w.extra.emplace_back(hi,0.);
+    shape_seeds(model,lo,hi,false,exact,[&](double c){w.extra.emplace_back(c,0.);});
+    unique_points(w.extra);
+  }
+  const size_t seed_count=full_retry?w.extra.size():model.sx.size();
+  auto coordinate=[&](size_t i){return full_retry?w.extra[i].first:model.sx[i];};
   md::ShapeSample left=sample(lo);
   std::array<md::ShapeNode,md::shape_depth+2> stack;
   size_t seed=0;double a=lo,density=start*epsilon,density_point=INFINITY;bool density_ready=false;
   while(a<hi){
-    while(seed<model.sx.size()&&model.sx[seed]<=a)++seed;
-    const double static_point=seed<model.sx.size()?model.sx[seed]:INFINITY;
+    while(seed<seed_count&&coordinate(seed)<=a)++seed;
+    const double static_point=seed<seed_count?coordinate(seed):INFINITY;
     while(density<stop){
       if(!density_ready){
         if(++work>md::shape_work){++w.stats[25];return false;}
@@ -250,7 +334,7 @@ bool search_shape(const Model &model,double period,double lo,double hi,int K,dou
       }
       unique_points(w.points);
       if(node.b==hi&&md::ambiguous_sh_cutoff(m,w.points.back().first,w.points.back().second)){flags|=16;return false;}
-      if(!collect_roots(m,omega,w,K,tol,true,node.b==hi))return false;
+      if(!collect_roots(m,omega,w,K,tol,true,node.b==hi,witnesses))return false;
       if(static_cast<int>(w.roots.size())>=K){
         if(md::has_close_roots(w.roots.data(),w.roots.size(),w.policy.close_root_rtol))flags|=4096;
         if(!exact)++w.stats[17];
@@ -273,7 +357,7 @@ void unique_points(std::vector<Point> &p){
   p.erase(std::unique(p.begin(),p.end(),[](const Point&a,const Point&b){return a.first==b.first;}),p.end());
 }
 
-bool collect_roots(const md::Medium &m,double omega,Scratch &w,int K,double tol,bool first=true,bool last=true){
+bool collect_roots(const md::Medium &m,double omega,Scratch &w,int K,double tol,bool first=true,bool last=true,std::vector<double>* witnesses){
   auto &p=w.points;auto &roots=w.roots;
   for(size_t i=0;i+1<p.size();++i){
     double a=p[i].first,b=p[i+1].first,fa=p[i].second,fb=p[i+1].second;
@@ -296,6 +380,7 @@ bool collect_roots(const md::Medium &m,double omega,Scratch &w,int K,double tol,
           if(static_cast<int>(w.refined.size())<w.refinement_cache_limit)w.refined.push_back({a,b,r});
         }
         roots.push_back(r);
+        if(witnesses)witnesses->push_back(r);
       }
     }
   }
@@ -513,7 +598,7 @@ class CpuSolver {
     {
       py::gil_scoped_release release;
       for(auto &w:work){w.stats.fill(0);w.profile=profile;w.policy=policy_;w.sample_gap=0.;w.risk=0;w.escalated=false;w.window_s=w.gap_s=w.sample_s=w.inverse_s=w.sort_s=w.refine_s=w.adaptive_s=w.dense_s=0.;w.cache_hits=w.cache_misses=w.refinement_cache_hits=w.dense_cache_hits=0;
-        w.auto_relaxed_leaves=0;
+        w.auto_relaxed_leaves=w.graded_searches=w.graded_retries=w.graded_conflicts=0;
         if(policy_.reuse_refinement)w.dense_values.reserve(32769);
         w.refinement_cache_limit=policy_.reuse_refinement?16*K:0;
         w.refined.reserve(w.refinement_cache_limit);
@@ -521,11 +606,15 @@ class CpuSolver {
         w.ka.resize(L);w.kb.resize(L);w.gammk.resize(L);
         if(continuing)w.edges.resize(K);}
       auto stage_start=profile?Clock::now():Clock::time_point{};
+      const double shortest_period=*std::min_element(periods.data(),periods.data()+nf);
       pool.run(B,[&](size_t i,int){
         auto &q=models[i];q.ia.resize(L);q.ib.resize(L);q.irho.resize(L);q.irho2.resize(L);const size_t off=i*L;
         q.view={h.data()+off,vp.data()+off,vs.data()+off,rho.data()+off,q.ia.data(),q.ib.data(),L,wave,nullptr,nullptr,nullptr,q.irho.data(),q.irho2.data(),secular_,refinement_};
         q.sh_guide=!wave||md::sh_has_guide(q.view);
         const double lo=bounds.data()[2*i],hi=bounds.data()[2*i+1];
+        q.graded=shape_&&automatic&&!continuation&&sampling_rtol_<0.&&policy_.accuracy==md::Accuracy::Auto&&
+                 hi==std::nextafter(q.view.vs[L-1],0.)&&
+                 graded_profile(q.view.h,q.view.vp,q.view.vs,q.view.rho,L,shortest_period);
         if(hi<=lo||(hi>lo&&!q.sh_guide))return;
         for(int j=0;j<L;++j){const double rj=rho.data()[off+j];q.ia[j]=1./(vp.data()[off+j]*vp.data()[off+j]);q.ib[j]=vs.data()[off+j]==0.?0.:1./(vs.data()[off+j]*vs.data()[off+j]);q.irho[j]=1./rj;q.irho2[j]=q.irho[j]*q.irho[j];}
         const int top=q.view.vs[0]==0.?1:0;
@@ -556,17 +645,9 @@ class CpuSolver {
         }
         if(shape_){
           q.sx.clear();q.sx.reserve(6*L+174-(continuing&&reuse_density_?31:0));q.sx.push_back(lo);q.sx.push_back(hi);
-          auto seed=[&](double c){if(c>lo&&c<hi&&std::isfinite(c))q.sx.push_back(c);};
           const double model_lower=automatic&&canonical_lower?lo:md::automatic_lower(q.view);
-          const double anchor=model_lower>0.&&std::isfinite(model_lower)?std::fmin(lo,model_lower):lo;
-          const double anchor_hi=std::nextafter(q.view.vs[L-1],0.);
-          if(hi>lo){
-            const double log_anchor=std::log(anchor), log_span=std::log(anchor_hi)-log_anchor;
-            for(int j=1;j<128;++j)seed(std::exp(log_anchor+log_span*j/128.));
-          }
-          for(int j=q.view.wave&&top?1:0;j<L;++j)for(double v:{q.view.vp[j],q.view.vs[j]})for(int side=-1;side<=1;++side)seed(v*(1.+side*1e-7));
-          seed(q.seed);seed(.9*q.seed);seed(q.water_seed);seed(.9*q.water_seed);
-          if(policy_.accuracy==md::Accuracy::High)for(double v:{q.seed,q.water_seed})for(double gap:{1e-7,1e-6,1e-5,1e-4,1e-3}){seed(v*(1.-gap));seed(v*(1.+gap));}
+          q.anchor=model_lower>0.&&std::isfinite(model_lower)?std::fmin(lo,model_lower):lo;
+          shape_seeds(q,lo,hi,q.graded,policy_.accuracy==md::Accuracy::High,[&](double c){q.sx.push_back(c);});
           std::sort(q.sx.begin(),q.sx.end());q.sx.erase(std::unique(q.sx.begin(),q.sx.end()),q.sx.end());
         }
       });
@@ -615,10 +696,12 @@ class CpuSolver {
           if(lev==4)w.escalated=true;
           previous_ok=ok;w.previous=w.roots;
         }return -1;};
-        bool shape_ok=false;unsigned shape_diagnostics=0;
+        bool shape_ok=false,graded_conflict=false;unsigned shape_diagnostics=0;
         if(wave&&love_phase_){
           w.roots.resize(K);int nr=0,ev=0;
-          shape_ok=md::love_phase_roots(w.medium,omega,lo,hi,K,tol,w.roots.data(),nr,ev);w.stats[0]+=ev;
+          shape_ok=model.graded&&graded_love_roots(w.medium,omega,lo,hi,K,tol,w.roots.data(),nr,ev);
+          if(!shape_ok)shape_ok=md::love_phase_roots(w.medium,omega,lo,hi,K,tol,w.roots.data(),nr,ev);
+          w.stats[0]+=ev;
           if(shape_ok){w.roots.resize(nr);level=11;++w.stats[27];w.stats[2]+=nr;
             if(md::has_close_roots(w.roots.data(),nr,w.policy.close_root_rtol))word|=4096;}
           else{w.roots.clear();word|=16384;++w.stats[28];}
@@ -627,7 +710,28 @@ class CpuSolver {
           const auto begin=profile?Clock::now():Clock::time_point{};
           unsigned attempt=0;
           const auto relaxed_before=w.auto_relaxed_leaves;
-          shape_ok=search_shape(model,period,lo,hi,K,tol,sampling_rtol_,w,attempt);
+          if(model.graded)w.guarded.clear();
+          shape_ok=search_shape(model,period,lo,hi,K,model.graded?std::min(tol,1e-7):tol,sampling_rtol_,w,attempt,
+                                false,model.graded?&w.guarded:nullptr);
+          if(model.graded){
+            ++w.graded_searches;
+            if(!shape_ok||md::has_close_roots(w.roots.data(),w.roots.size(),w.policy.close_root_rtol)){
+              ++w.graded_retries;attempt=0;
+              if(!shape_ok)w.guarded.clear();
+              w.full.clear();w.auto_relaxed_leaves=relaxed_before;
+              const double shape_tol=std::min(tol,1e-7);
+              shape_ok=search_shape(model,period,lo,hi,K,shape_tol,sampling_rtol_,w,attempt,true,&w.full);
+              if(!shape_ok)w.full.clear();
+              // Only a completed solve supplies witnesses, and only roots
+              // refined inside signed brackets are recorded. A new lower root
+              // may legitimately displace the highest root of a complete prefix.
+              graded_conflict=!w.guarded.empty()&&(!shape_ok||!md::contains_witnesses(
+                  w.roots.data(),w.roots.size(),w.guarded.data(),w.guarded.size(),K,shape_tol));
+              if(graded_conflict){
+                shape_ok=false;word|=1024;++w.stats[15];++w.graded_conflicts;
+              }
+            }
+          }
           if(shape_ok){
             word|=attempt;
             if(w.auto_relaxed_leaves!=relaxed_before)word|=1u<<17;
@@ -636,7 +740,14 @@ class CpuSolver {
           else{shape_diagnostics=attempt;++w.stats[26];w.roots.clear();}
           if(profile)w.adaptive_s+=seconds(begin);
         }
-        if(!shape_ok&&w.policy.accuracy!=md::Accuracy::High){
+        if(graded_conflict){
+          // Require agreement of the two original dense levels, and account
+          // for witnesses from both completed adaptive searches.
+          level=search(false,4);
+          for(const auto *witness:{&w.guarded,&w.full})
+            if(level>=0&&!md::contains_witnesses(w.roots.data(),w.roots.size(),witness->data(),witness->size(),K,tol))
+              level=-1;
+        }else if(!shape_ok&&w.policy.accuracy!=md::Accuracy::High){
           const auto begin=profile?Clock::now():Clock::time_point{};
           level=search_observation(model,period,lo,hi,K,tol,w,word)?(md::observation_accuracy(w.policy.accuracy)==md::Accuracy::Balanced?6:7):-1;
           if(profile)w.dense_s+=seconds(begin);
@@ -673,7 +784,11 @@ class CpuSolver {
           }
         }
         if(shape_&&!shape_ok)word|=8192|shape_diagnostics;
-        if(cutoff)word|=16;if(word&16)++w.stats[7];flags_data[t]=word;levels_data[t]=level;counts_data[t]=ready?w.roots.size():-1;
+        if(cutoff)word|=16;if(word&16)++w.stats[7];flags_data[t]=word;
+        // Private marker consumed by the Python wrapper before publication.
+        // A verifier without the signed guard roots cannot resolve this row.
+        levels_data[t]=graded_conflict&&!ready?-5:level;
+        counts_data[t]=ready?w.roots.size():-1;
       };
       if(!continuing){
         pool.run(static_cast<size_t>(B)*nf,solve_global);
@@ -876,6 +991,10 @@ class CpuSolver {
       for(const auto &w:work)relaxed+=w.auto_relaxed_leaves;
       stats["auto_relaxed_leaves"]=relaxed;
     }
+    unsigned long long graded=0,retries=0,conflicts=0;
+    for(const auto &w:work){graded+=w.graded_searches;retries+=w.graded_retries;conflicts+=w.graded_conflicts;}
+    stats["graded_shape_searches"]=graded;stats["graded_shape_full_retries"]=retries;
+    stats["graded_shape_conflicts"]=conflicts;
     stats["period_threshold"]=policy_.period_threshold;
     stats["sampling_capacity"]=CAP;
     stats["dense_tile"]=policy_.accuracy==md::Accuracy::High?policy_.cpu_dense_tile:64;
@@ -917,7 +1036,7 @@ PYBIND11_MODULE(_cpu,m){
   bind_eigenfunctions(m);
   bind_phase_kernels(m);
   m.attr("ANCHOR_COEFFICIENT_BYTES_PER_LAYER")=MD_CPU_ANCHOR_COEFFICIENTS ? 7*6*sizeof(double) : 0;
-  m.attr("ABI_VERSION")=11;m.attr("VERSION")="0.6.0.dev3";
+  m.attr("ABI_VERSION")=11;m.attr("VERSION")="0.6.0.dev4";
   m.attr("SUPPORTS_CANONICAL_LOWER")=true;
   m.attr("SUPPORTS_AUTO_ACCURACY")=true;
   m.def("continuity_screen",&continuity_screen<float>,py::arg("periods").noconvert(),
@@ -926,6 +1045,16 @@ PYBIND11_MODULE(_cpu,m){
         py::arg("phase").noconvert(),py::arg("prediction"),py::arg("bilateral"));
   m.attr("SUPPORTS_CONTINUATION")=true;
   py::class_<CpuSolver>(m,"CpuSolver").def(py::init<int,int,double,double,bool,double,int,int,int>(),py::arg("threads"),py::arg("accuracy")=0,py::arg("period_threshold")=0.,py::arg("close_root_rtol")=.005,py::arg("shape")=false,py::arg("sampling_rtol")=.001,py::arg("secular")=0,py::arg("refinement")=1,py::arg("love_phase")=1).def("use_anchor_coefficients",&CpuSolver::use_anchor_coefficients).def("run",&CpuSolver::run,py::arg("thickness"),py::arg("vp"),py::arg("vs"),py::arg("rho"),py::arg("periods"),py::arg("bounds"),py::arg("nmodes"),py::arg("wave"),py::arg("automatic"),py::arg("tol"),py::arg("accept"),py::arg("profile")=false,py::arg("group_velocity")=false,py::arg("group_rtol")=.001,py::arg("canonical_lower")=false,py::arg("continuation")=false,py::arg("anchor_stride")=4);
+  m.def("graded_profiles",[](Array h, Array vp, Array vs, Array rho,double shortest_period){
+    if(h.ndim()!=2||vp.ndim()!=2||vs.ndim()!=2||rho.ndim()!=2||
+       h.shape(0)!=vp.shape(0)||vp.shape(0)!=vs.shape(0)||vp.shape(0)!=rho.shape(0)||
+       h.shape(1)!=vp.shape(1)||vp.shape(1)!=vs.shape(1)||vp.shape(1)!=rho.shape(1))throw py::value_error("model shapes differ");
+    int layers=vp.shape(1);
+    if(!vp.shape(0)||layers<32)return false;
+    for(py::ssize_t i=0;i<vp.shape(0);++i)
+      if(!graded_profile(h.data(i,0),vp.data(i,0),vs.data(i,0),rho.data(i,0),layers,shortest_period))return false;
+    return true;
+  });
   m.def("bounds",[](Array h,Array vp,Array vs,Array rho,int wave,py::object low,py::object high){
     int B=h.shape(0),L=h.shape(1);py::array_t<double> result({B,2});
     const bool auto_low=low.is_none(),auto_hi=high.is_none();double given_low=auto_low?0.:low.cast<double>(),given_hi=auto_hi?0.:high.cast<double>();

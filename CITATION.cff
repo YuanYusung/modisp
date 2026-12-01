@@ -4,6 +4,6 @@ title: "modisp"
 authors:
   - name: "Yuan Yusong"
     type: entity
-version: "0.6.0.dev3"
+version: "0.6.0.dev4"
 license: BSD-3-Clause
 abstract: "Multimodal P-SV and SH phase and group dispersion with an FP64 CPU backend and an optional CUDA backend with FP64/FP32 evaluation and anchor frequency continuation."

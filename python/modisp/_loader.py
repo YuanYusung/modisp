@@ -2,7 +2,7 @@
 import importlib
 
 ABI_VERSION = 11
-VERSION = "0.6.0.dev3"
+VERSION = "0.6.0.dev4"
 
 
 class BackendUnavailableError(RuntimeError):

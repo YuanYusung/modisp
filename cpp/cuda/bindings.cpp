@@ -345,7 +345,7 @@ void bind_eigenfunctions(py::module_ &);
 void bind_phase_kernels(py::module_ &);
 PYBIND11_MODULE(_cuda, m) {
   m.attr("ABI_VERSION")=11;
-  m.attr("VERSION")="0.6.0.dev3";
+  m.attr("VERSION")="0.6.0.dev4";
   bind_qe(m);
   bind_review_groups(m);
   bind_eigenfunctions(m);

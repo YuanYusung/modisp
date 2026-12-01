@@ -6,11 +6,11 @@ an FP64 CPU backend and an optional CUDA 12 backend.
 
 ## Install
 
-Build the 0.6.0.dev3 CPU package with Python 3.10 or newer,
+Build the 0.6.0.dev4 CPU package with Python 3.10 or newer,
 CMake 3.22 or newer, and a C++17 compiler.
 
 ```sh
-git clone --branch dev/0.6.0-dev3 https://github.com/YuanYusung/modisp.git
+git clone --branch dev/0.6.0-dev4 https://github.com/YuanYusung/modisp.git
 cd modisp
 python -m pip install .
 modisp doctor
@@ -38,14 +38,10 @@ and g/cm³. A zero-thickness last row represents the half-space. Use
 `dispersion_batch` for many models or reuse a `Solver` across calls. Results
 include validity masks and numerical diagnostics.
 
-## What’s new in 0.6.0.dev3
+## What’s new in 0.6.0.dev4
 
-- Adaptive CPU and CUDA solves choose between independent frequency search
-  and two-anchor continuation. Results record the route and its reason.
-- Optional FP64 phase-velocity kernels, displacement and traction
-  eigenfunctions, mode orders and branch tracking on CPU and CUDA.
-- Selected CUDA FP32 Rayleigh traces use FP64 checks for isolated
-  fundamental roots.
+- CPU FP64 does less phase-search work on smoothly graded solid profiles.
+- CUDA FP64 batches more continuity checks within the same workspace budget.
 
 Phase velocity uses FP64 by default. Adaptive CUDA supports opt-in FP32.
 

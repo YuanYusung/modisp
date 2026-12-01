@@ -16,11 +16,18 @@ class ContinuityFlag(IntFlag):
 
 
 def review(solver, backend, models, periods, wave, bounds, velocity, trace, levels, counts,
-           group, group_flags, flags, stats, occupied_bytes):
+           group, group_flags, flags, stats, occupied_bytes, witness_failures=None):
     """Confirm the complete prefix plus two guard roots, compacting only suspect rows."""
     from . import _cpu, Solver, TRACE_SEARCH_UNCONVERGED, TRACE_UNRESOLVED_BRACKET, TRACE_F_REJECTED, TRACE_FP64_REPAIR, TRACE_NEAR_CUTOFF
     reason_bits = int(ContinuityFlag.ENVELOPE | ContinuityFlag.CLOSE_FP32 | ContinuityFlag.PREDICTION | ContinuityFlag.SEARCH)
-    model_ids, freq_ids = np.nonzero(flags & reason_bits)
+    pending = (flags & reason_bits) != 0
+    if witness_failures is not None:
+        # These CPU rows failed an independent dense review against the
+        # private guard roots. The public prefix cannot resolve the mismatch.
+        flags[witness_failures] |= int(ContinuityFlag.UNRESOLVED)
+        stats["continuity_unresolved"] += int(np.count_nonzero(witness_failures))
+        pending &= ~witness_failures
+    model_ids, freq_ids = np.nonzero(pending)
     n = len(model_ids)
     stats['continuity_suspected'] = n
     if not n:

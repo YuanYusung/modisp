@@ -1,5 +1,15 @@
 # Changes
 
+## 0.6.0.dev4 (development)
+
+- Reduce FP64 phase-search work on smoothly graded solid stacks on CPU. Use
+  the SH phase count to isolate Love modes before signed secular refinement.
+- Let compact FP64 CUDA continuity review reclaim the completed primary
+  workspace when it would otherwise require many small launches.
+- Known limitation on graded CPU profiles. In a higher-mode Rayleigh case,
+  `accuracy="auto"` missed two adjacent roots and shifted a later mode. The
+  `high` preset recovered both roots in that case.
+
 ## 0.6.0.dev3 (development)
 
 - Default to `frequency_strategy="auto"` on adaptive grids. Choose independent search or two-anchor continuation using the model, period spacing, resident batch and device throughput. Both explicit strategies remain available.

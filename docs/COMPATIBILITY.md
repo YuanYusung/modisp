@@ -1,6 +1,6 @@
 # Compatibility
 
-modisp 0.6.0.dev3 requires Python 3.10 or newer. The CPU extension and the optional
+modisp 0.6.0.dev4 requires Python 3.10 or newer. The CPU extension and the optional
 CUDA plugin share private ABI version 11. Install the matching distributions
 together.
 CUDA adaptive solvers default to `secular="fast"`; CPU and legacy uniform

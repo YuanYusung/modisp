@@ -7,7 +7,7 @@ The Python import package and command-line program are both named `modisp`.
 ```sh
 python -m venv .venv
 # Activate the environment using your shell's normal command.
-python -m pip install /path/to/modisp-0.6.0.dev3-<matching-tags>.whl
+python -m pip install /path/to/modisp-0.6.0.dev4-<matching-tags>.whl
 modisp doctor
 python /path/to/examples/quickstart.py
 ```
@@ -18,11 +18,11 @@ and disba/Numba) are optional.
 
 ## Optional CUDA 12 plugin
 
-Version 0.6.0.dev3 uses private ABI 11. Replace both packages together when
+Version 0.6.0.dev4 uses private ABI 11. Replace both packages together when
 upgrading. If you built a plugin wheel, install it after the CPU package.
 
 ```sh
-python -m pip install /path/to/modisp_cuda12-0.6.0.dev3-<matching-tags>.whl
+python -m pip install /path/to/modisp_cuda12-0.6.0.dev4-<matching-tags>.whl
 modisp doctor
 ```
 
@@ -52,7 +52,7 @@ The plugin source distribution is self-contained and requires a CUDA 12
 toolkit plus a supported host compiler:
 
 ```sh
-CUDACXX=/usr/local/cuda/bin/nvcc python -m pip install /path/to/modisp_cuda12-0.6.0.dev3.tar.gz
+CUDACXX=/usr/local/cuda/bin/nvcc python -m pip install /path/to/modisp_cuda12-0.6.0.dev4.tar.gz
 ```
 
 For a combined source tree, first run `python tools/prepare_release.py` to copy
@@ -80,8 +80,8 @@ modisp doctor
 Provide a wheelhouse with runtime dependencies and matching modisp wheels:
 
 ```sh
-python -m pip install --no-index --find-links /path/to/wheelhouse modisp==0.6.0.dev3
-python -m pip install --no-index --find-links /path/to/wheelhouse modisp-cuda12==0.6.0.dev3
+python -m pip install --no-index --find-links /path/to/wheelhouse modisp==0.6.0.dev4
+python -m pip install --no-index --find-links /path/to/wheelhouse modisp-cuda12==0.6.0.dev4
 ```
 
 For an offline source build, also collect scikit-build-core, pybind11 and their

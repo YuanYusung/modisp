@@ -77,7 +77,7 @@ reuse their native thread pool or device allocation across compatible calls.
 | `group_velocity` | `False` | Additional FP64 group velocities with independent per-root flags |
 | `continuity_check` | `True` | Check neighboring phases and CUDA FP32 near-duplicates in adaptive auto/balanced/fast solves |
 | `group_rtol` | `1e-3` | Relative group-derivative consistency target, strictly between zero and one |
-| `frequency_strategy` | `"independent"` | `"anchor_continuation"` requests CPU or CUDA auto/balanced/fast prediction on at least eight unique periods |
+| `frequency_strategy` | adaptive `"auto"`, uniform `"independent"` | `"auto"` selects a route for this solve. Explicit `"independent"` and `"anchor_continuation"` select the corresponding CPU or CUDA search |
 | `anchor_stride` | `4` | Continuation anchor spacing; integer of at least two |
 | `nc`, `block` | `512`, `256` | Legacy uniform settings |
 
@@ -310,7 +310,7 @@ configured scan and retains `TRACE_LOVE_PHASE_FALLBACK=16384`. Inspect
 `love_phase_accepted` and `love_phase_fallbacks` in stats. The default phase root
 tolerance is `min(c_tol_rel,1e-8)` before original-function refinement. General
 Rayleigh root discovery, preset budgets and close-cluster limitations remain
-as documented above. CPU and CUDA package versions and private ABI 9 must match.
+as documented above. CPU and CUDA package versions and private ABI 10 must match.
 
 ## Phase continuity review
 
@@ -343,13 +343,15 @@ Explicit continuation still verifies spectral evidence found during its own audi
 | `REPAIRED` | 2 | The review replaced this trace |
 | `UNRESOLVED` | 4 | The review could not confirm an ordered prefix. Original results are retained |
 | `NO_BILATERAL` | 8 | Endpoint, wide gap, or no mode with two finite neighbors |
-| `ENVELOPE` | 16 | A supported mode is missing or outside the bilateral envelope |
+| `ENVELOPE` | 16 | A supported interior mode is missing or outside its envelope, or an endpoint jumps away from its one-sided projection |
 | `CLOSE_FP32` | 32 | Two adjacent FP32 output roots are within 16 ULP |
 | `PREDICTION` | 64 | Continuation found evidence requiring independent verification |
 | `SEARCH` | 128 | Auto received an unresolved bracket, an unconverged trace or conflicting root families |
 
 Build the core and CUDA wheels from this branch together. The core Python package
 uses its bundled native CPU extension for screening results from both backends.
+
+The endpoint check extrapolates the nearest two finite interior values in log period when the three-point span is at most 0.25 and the extrapolated step is at most twice the interior interval. A deviation above 3% that also exceeds the predicted step magnitude by a factor of 1.2 triggers independent review. The endpoint retains `NO_BILATERAL`.
 
 A zero flag records a completed screen with no trigger on a supported trace.
 Endpoint omissions and a consistently missing branch across several periods can
@@ -358,7 +360,7 @@ cannot establish physical mode identity. `stats()` counts suspected traces,
 shortened and full searches, repaired and unresolved traces once per computed
 period using the `continuity_` prefix.
 
-## Group velocity and frequency continuation (0.5.0)
+## Group velocity and frequency continuation
 
 `Solver(group_velocity=True)` adds FP64 `group_velocity[B,K,T]`, uint32
 `group_velocity_flags` and boolean `group_velocity_valid` (also named
@@ -367,11 +369,25 @@ change accepted phase values or their status. `GroupVelocityFlag` reports
 missing roots, polish failure, unstable derivatives, ill conditioning, close
 roots and nonfinite evaluations; valid means finite with zero group flags.
 
-`frequency_strategy="anchor_continuation"` requests CPU or CUDA auto/balanced/fast
-prediction between global-search anchors. It activates only with at least
-eight unique periods. High accuracy, smaller grids and grids without
-interior targets within the anchor log-gap limit use independent solves,
-recording `frequency_strategy_used` and `frequency_strategy_reason`.
+With the default `frequency_strategy="auto"`, the solver chooses once per call.
+On CPU it uses period spacing, wave family and layer count. On CUDA it also uses
+the selected device’s FP32/FP64 throughput ratio, the number of SMs and the number
+of model-period traces that fit in one resident chunk. The decision uses a common
+capacity estimate with room for group output so enabling group velocities keeps
+the phase search route at memory thresholds. Only requested arrays are allocated. `stats()`, `kernel_report()`
+and the result expose the request, `frequency_strategy_used` and
+`frequency_strategy_reason`. The CLI accepts the same three strategy names.
+
+Continuation requires eight unique periods and a pair of independent anchors with an
+interior target within the log-gap limit. High accuracy and ineligible grids use
+independent search. Eligible `accuracy="fast"` retains continuation when the
+workspace permits because its relaxed refinement can return different roots at the
+strict tolerance. Eligible CUDA FP32 Rayleigh `qe_adaptive` also retains the anchor
+confirmation on multi-root traces. An explicit strategy bypasses the cost comparison. When automatic
+dispatch selects independent CUDA FP32 Rayleigh search on an eligible grid, the solver
+checks isolated fundamental roots on sparse traces against the original FP64 model.
+With `profile=True`, the counters `sparse_fp64_checked_roots`, `sparse_fp64_polished_roots` and
+`sparse_fp64_unconfirmed_roots` report the outcomes.
 All output arrays retain input order and duplicates. Adaptive independent
 search solves each exactly equal FP64 input period once. CUDA high-accuracy
 FP32 keeps all requested traces because its repair budget depends on batch
@@ -379,8 +395,9 @@ size. In `stats()`, `periods_requested` is the length of the input and
 `periods_computed` is the number sent to the native solver per model.
 Native evaluation counters count the work actually performed.
 
-Requested continuation
-provides `prediction_flags[B,T]`; independent search uses `None`.
+For adaptive searches, `auto` and `anchor_continuation` provide
+`prediction_flags[B,T]`, with `BYPASSED` for independent solves. Explicit
+`independent` returns `None`.
 `PredictionFlag.SOURCE_SEARCH_UNCERTAIN=64` retains a bounding anchor's
 sampling-risk hint. Actual close source roots still force global fallback.
 Both anchors must report the same positive root count `NR <= nmodes+2`,
@@ -399,3 +416,87 @@ accepted plus fallback targets, excluding anchors and bypasses; it is
 `None` when that denominator is zero.
 `frequency_strategy`, `anchor_stride` and `group_rtol` appear in metadata.
 Legacy uniform rejects both features. See [algorithms, flags and examples](GROUP_CONTINUATION_0_5_0.md).
+
+### Continuation performance diagnostics
+
+A Love-wave short-window review first counts SH phase levels in FP64. When the
+window cannot contain the requested prefix and its two guards, the solver goes
+directly to full-window independent review. `continuity_love_short_skipped`
+counts these skipped short searches. `continuity_local_searches` and
+`continuity_full_searches` count independent searches actually performed.
+An instance can reuse its verifier workspace across compatible calls.
+`review_workspace_bytes` reports its reserved size and
+`resident_workspace_bytes` includes the primary engine and the retained reviewer.
+`close()` releases both.
+
+With `profile=True`, `stats()["timings_s"]` reports the following stage times in seconds.
+
+| Operation | Timing fields | Counts in `stats()` |
+|---|---|---|
+| Independent anchors and their slopes | `continuation_anchor_search`, `continuation_derivatives`. CUDA also reports `continuation_anchor_compact`, `continuation_anchor_polish`, `continuation_anchor_stencils` | `continuation_derivative_roots`, `continuation_derivative_evaluations`, `continuation_prescreen_skipped_roots` |
+| Predicted windows and signed inter-root gaps | CPU `continuation_windows_worker`, `continuation_gaps_worker`. CUDA `continuation_windows`, `continuation_gap_audit` | `continuation_window_refinements`, `continuation_gap_intervals`, `continuation_window_evaluations`, `continuation_gap_evaluations` |
+| CUDA FP32 Rayleigh confirmation | `continuation_confirm_prepare`, `continuation_confirm_and_commit` | `continuation_fp64_checked_roots`, `continuation_fp64_polished_roots`, `continuation_fp64_local_polished_roots`, `continuation_fp64_confirmation_evaluations`, `continuation_confirm_output_evaluations` |
+| Independent continuity review | `continuity_love_short_count`, `continuity_local_review`, `continuity_full_review`, `continuity_mixed_review` | `continuity_love_short_checks`, `continuity_love_short_skipped`, `continuity_local_searches`, `continuity_full_searches` |
+
+CPU worker times sum the active workers. CUDA kernel times use device events.
+The confirmation and commit stage includes recording results. Review timers are
+part of `continuity`, and the slope and local-search timers include their native
+substages. A CUDA batch with both short and full rows contributes once to
+`continuity_mixed_review`. The short and full search counters count individual rows,
+including second-pass full searches after unsuccessful short windows.
+Use unprofiled public-call wall times for throughput comparisons.
+GPU and CPU stage counters and workspace estimates are recorded for each workload.
+
+## Phase kernels, eigenfunctions and mode identification
+
+Supply these options to `Solver`, `dispersion` or `dispersion_batch`. They are disabled
+by default. Postprocessing uses the final reviewed roots and computes in FP64 on the
+selected backend. Each output has the original model, mode-slot and period axes.
+
+- `phase_kernels=True` selects all four layer parameters. A parameter name or a sequence
+  selects individual derivatives. For example, `result.phase_kernels["vs"][b,k,t,l]`
+  is the partial derivative of phase velocity at fixed period with respect to layer
+  `l` shear speed. `phase_kernel_valid` and `phase_kernel_flags` have the same keys and
+  shape. Parameter units are km for thickness, km/s for velocities and g/cm³ for
+  density. Holding the other thicknesses fixed moves all deeper interfaces with the
+  changed layer. Finite zero thickness uses the right derivative. Half-space
+  thickness and Love-wave Vp have exact zero derivatives at a valid isolated
+  root. Fluid Vs carries `PhaseKernelFlag.FIXED_PARAMETER`.
+  Numerical failures carry NaN and a flag. The layer derivatives follow implicit
+  differentiation of the signed SH or Dunkin equation at a polished root:
+  `dc/dp = −(∂D/∂p)/(∂D/∂c)` at fixed frequency. The forward pass saves the
+  layer states. A reverse pass combines the adjoint with two-step local
+  transfer-operator differences, with work proportional to layer count.
+- `eigenfunctions=True` returns fields at each layer top. `depths=[...]` enables the
+  fields and supplies physical depths in km below the surface; ordering and repeated
+  depths are preserved. `eigenfunction_depths[B,D]` gives their coordinates, and
+  `eigenfunctions[name][B,K,T,D]` contains their values. The lower material owns an
+  interface sample. Use `eigenfunction_flags[B,K,T]` to check the root and field.
+  The mass integral of squared displacement is one, including fluid and the decaying
+  half-space. With depth positive downward, propagation proportional to exp(i(kx−ωt))
+  and traction on a positive-z plane, Rayleigh displacement is (i·ur, uz), traction
+  is (i·tr, tz). Love uses real transverse ut and traction tt. An eigenvector's
+  overall sign is arbitrary; cross-period overlaps are sign invariant.
+- `identify_modes=True` enables mass-weighted displacement overlap and spectral
+  checks on the sorted unique periods. `mode_order` is the number of lower
+  eigenfrequencies at fixed horizontal wavenumber for a resolved Rayleigh mode;
+  Love uses transverse displacement nodes and SH phase. `branch_id` follows
+  displacement character within one model. Both arrays have shape [B,K,T], with
+  −1 for unclassified roots. A cropped lower prefix can produce unknown orders
+  with valid branch IDs. `result.mode` remains the index into the velocity array.
+  `branch_match_score` is squared normalized overlap, or the minimum edge score of a
+  refined path. A weak match to a known order also triggers midpoint checking. New branch starts can have NaN scores. `branch_flags` records
+  invalid fields, unresolved orders, starts, ambiguity and midpoint refinements.
+  Assignment maximizes total overlap. A link needs a score of at least 0.65 and
+  a margin of 0.08 over both row and column alternatives. An ambiguous edge
+  can trigger up to three midpoint bisections with independent FP64 high searches.
+  Matching processes one model and a budgeted block of periods at a time.
+  `Solver.stats()["mode_overlap_workspace_bytes"]` is the largest temporary overlap array
+  and `mode_tracking_blocks` counts the processed model/period blocks.
+
+The CLI accepts `--phase-kernels [thickness vp vs rho]`, `--eigenfunctions`,
+`--depths KM [KM ...]` and `--identify-modes`. NPZ output uses
+`phase_kernel_<parameter>`, `phase_kernel_valid_<parameter>`,
+`phase_kernel_flags_<parameter>` and `eigenfunction_<component>`;
+the remaining names match the Python attributes. All arrays load with
+`allow_pickle=False`.

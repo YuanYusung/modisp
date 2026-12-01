@@ -1,4 +1,4 @@
-"""Opt-in CUDA frequency prediction, fallback, and period-index restoration."""
+"""Frequency prediction, independent fallback and period-index restoration."""
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -35,7 +35,7 @@ def test_legacy_uniform_rejects_new_features(option, value):
 
 def test_cpu_high_continuation_request_bypasses_without_changing_results():
     periods = np.geomspace(.2, .4, 17)
-    with md.Solver(backend="cpu", accuracy="high") as reference, md.Solver(
+    with md.Solver(backend="cpu", accuracy="high", frequency_strategy="independent") as reference, md.Solver(
         backend="cpu", accuracy="high", frequency_strategy="anchor_continuation"
     ) as solver:
         expected = reference(*MODEL, periods, nmodes=2, wave="love")
@@ -78,7 +78,7 @@ def test_wrapper_restores_every_period_axis_with_a_native_test_double(monkeypatc
                 group_velocity=velocity+1., group_velocity_flags=group_flags,
                 prediction_flags=prediction)
 
-    module = SimpleNamespace(QeSolver=Native, SUPPORTS_AUTO_ACCURACY=True, available=lambda device: True,
+    module = SimpleNamespace(QeSolver=Native, SUPPORTS_AUTO_ACCURACY=True, SUPPORTS_CONTINUATION=True, available=lambda device: True,
                              set_device=lambda device: None)
     monkeypatch.setattr(md, "_load_cuda", lambda: module)
     unique = np.geomspace(.2, .4, 9)
@@ -111,7 +111,7 @@ def test_wrapper_restores_every_period_axis_with_a_native_test_double(monkeypatc
 ])
 def test_cuda_high_and_small_unique_grids_bypass(accuracy, periods):
     options = dict(backend="cuda", accuracy=accuracy)
-    with md.Solver(**options) as reference, md.Solver(
+    with md.Solver(frequency_strategy="independent", **options) as reference, md.Solver(
         frequency_strategy="anchor_continuation", **options
     ) as solver:
         expected = reference(*MODEL, periods, nmodes=1, wave="love")
@@ -128,7 +128,7 @@ def test_cuda_high_and_small_unique_grids_bypass(accuracy, periods):
 def test_cuda_dense_prediction_audits_and_preserves_root_prefix(precision):
     periods = np.geomspace(.2, .35, 65)
     options = dict(backend="cuda", precision=precision, accuracy="balanced")
-    with md.Solver(group_velocity=True, **options) as reference, md.Solver(
+    with md.Solver(frequency_strategy="independent", group_velocity=True, **options) as reference, md.Solver(
         frequency_strategy="anchor_continuation", group_velocity=True, **options
     ) as solver:
         expected = reference(*MODEL, periods, nmodes=1, wave="love")
@@ -162,7 +162,7 @@ def test_cuda_source_sampling_hint_allows_audited_isolated_root_prediction():
     periods = .5*np.exp(np.linspace(-.004, .004, 17))
     options = dict(backend="cuda", secular="dunkin")
     with md.Solver(accuracy="high", group_velocity=True, **options) as high, md.Solver(
-        accuracy="balanced", **options
+        accuracy="balanced", frequency_strategy="independent", **options
     ) as independent, md.Solver(
         accuracy="balanced", frequency_strategy="anchor_continuation", **options
     ) as solver:
@@ -306,7 +306,7 @@ def test_cuda_fp32_alias_witness_accepted_prefixes_match_independent_high():
     np.testing.assert_allclose(stored_continuation, stored_high, rtol=3e-5, atol=3e-6)
 
     options = dict(backend="cuda", precision="float32", accuracy="balanced")
-    with md.Solver(**options) as independent, md.Solver(
+    with md.Solver(frequency_strategy="independent", **options) as independent, md.Solver(
         frequency_strategy="anchor_continuation", **options
     ) as solver, md.Solver(
         backend="cuda", precision="float64", accuracy="high", c_tol_rel=1e-9
@@ -407,7 +407,7 @@ def test_cuda_rayleigh_difficult_cases_against_independent_high(case, monkeypatc
     periods = center*np.exp(np.linspace(-.004, .004, 17))
     common = dict(backend="cuda", cmin=.1)
     with md.Solver(accuracy="high", **common) as high, md.Solver(
-        accuracy="balanced", **common
+        accuracy="balanced", frequency_strategy="independent", **common
     ) as independent, md.Solver(
         accuracy="balanced", frequency_strategy="anchor_continuation", **common
     ) as solver:
@@ -444,3 +444,57 @@ def test_cli_continuation_metadata_and_bypass_flags(tmp_path):
         assert int(out["anchor_stride"]) == 3
         assert out["prediction_flags"].dtype == np.uint32
         assert np.all(out["prediction_flags"] & BYPASSED)
+
+@pytest.mark.parametrize("nmodes,thickness,period", [(2, 1., .2), (33, 40., 1.)])
+def test_love_local_precision_against_two_layer_equation(nmodes, thickness, period):
+    # The many-mode case crosses a CUDA warp boundary in both the root and gap audits.
+    periods = period*np.geomspace(1., 1.0001, 17)
+    model = ([thickness, 0.], *MODEL[1:])
+    with md.Solver(backend=BACKEND, frequency_strategy="anchor_continuation", accuracy="fast",
+                   c_tol_rel=1e-9 if nmodes>32 else 1e-4, close_root_rtol=1e-7,
+                   group_rtol=.05, threads=1) as solver:
+        out = solver(*model, periods, nmodes=nmodes, wave="love")
+    accepted = (out.prediction_flags[0] & ACCEPTED) != 0
+    assert np.any(accepted)
+    omega = 2*np.pi/periods[accepted]
+    ranks = np.arange(nmodes)[:, None]
+    low = np.full((nmodes, omega.size), 1.5)
+    high = np.full_like(low, 3.5)
+    # SH traction continuity: q*h = n*pi + atan2(mu_half*s, mu_layer*q).
+    for _ in range(53):
+        c = (low+high)/2.
+        q = omega*np.sqrt(1/1.5**2 - 1/c**2)
+        s = omega*np.sqrt(1/c**2 - 1/3.5**2)
+        above = q*thickness > np.pi*ranks + np.arctan2(2.7*3.5**2*s, 2.*1.5**2*q)
+        high = np.where(above, c, high)
+        low = np.where(above, low, c)
+    np.testing.assert_allclose(out.phase_velocity[0][:, accepted], (low+high)/2, rtol=2e-9, atol=1e-11)
+
+
+@pytest.mark.skipif(BACKEND != "cuda", reason="requires the FP32 CUDA solver")
+def test_fp32_rayleigh_accepted_window_preserves_high_reference_precision():
+    # A finite FP32 sign crossing on M06 model 1411 displaced an isolated
+    # fundamental by 5.9e-6 km/s at the 48th period on the RTX 5050.
+    path = Path(__file__).parent / "data" / "continuation_fp32_rayleigh_1411.npz"
+    if not path.is_file():
+        pytest.skip("requires the local FP32 Rayleigh regression fixture")
+    with np.load(path) as z:
+        with md.Solver(backend="cuda", precision="float32", group_velocity=True,
+                       frequency_strategy="anchor_continuation") as solver:
+            args = [z[k] for k in ("thickness", "vp", "vs", "rho", "periods")]
+            out = solver(*args, nmodes=5)
+            solver.profile = True
+            profiled = solver(*args, nmodes=5)
+            stats = solver.stats()
+        expected = z["reference"][:5]
+    assert stats["continuation_fp64_checked_roots"] > 0
+    assert 0 <= stats["continuation_fp64_local_polished_roots"] <= stats["continuation_fp64_polished_roots"]
+    stages = ("derivative", "window", "gap", "fp64_confirmation", "confirm_output")
+    assert sum(stats[f"continuation_{stage}_evaluations"] for stage in stages) == stats["continuation_evaluations"]
+    for field in ("phase_velocity", "group_velocity", "group_velocity_valid", "prediction_flags"):
+        np.testing.assert_array_equal(getattr(profiled, field), getattr(out, field))
+    actual = out.phase_velocity[0, :, 47]
+    np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(expected))
+    valid = np.isfinite(expected)
+    assert np.all(abs(actual[valid] - expected[valid]) <= np.maximum(3e-6, 2e-6*abs(expected[valid])))
+    assert out.phase_velocity.dtype == np.float32

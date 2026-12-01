@@ -9,6 +9,10 @@ from . import _cpu, _continuity
 from ._continuity import ContinuityFlag
 from ._loader import ABI_VERSION as _ABI_VERSION, VERSION as __version__
 from ._loader import BackendUnavailableError, CudaUnavailable, load as _load_cuda
+from ._frequency_cpu import choose_cpu
+from ._frequency_cuda import choose_cuda
+from . import _modal
+from ._modal import BranchFlag, EigenfunctionFlag, PhaseKernelFlag
 from .models import LayeredModel, CANONICAL_MODELS, random_model_batch, pad_batch, to_batch
 
 if _cpu.VERSION!=__version__ or _cpu.ABI_VERSION!=_ABI_VERSION:raise RuntimeError("CPU package and extension versions differ; reinstall a matching wheel")
@@ -70,6 +74,9 @@ class PredictionFlag(IntFlag):
 
 class DispersionBatch:
     def __init__(self, velocity, periods, nmodes, wave, flags, levels, counts, bounds, backend, reason, accuracy=None, close_root_rtol=.005,search_strategy=None,sampling_rtol=None,secular=None,refinement=None,love_strategy=None,group_velocity=None,group_velocity_flags=None,prediction_flags=None,group_rtol=None,frequency_strategy="independent",frequency_strategy_used="independent",frequency_strategy_reason="independent frequency search requested",anchor_stride=4,continuity_flags=None,continuity_unresolved=False):
+        self.phase_kernels = self.phase_kernel_flags = self.phase_kernel_valid = None
+        self.eigenfunctions = self.eigenfunction_depths = self.eigenfunction_flags = None
+        self.mode_order = self.branch_id = self.branch_match_score = self.branch_flags = None
         self.phase_velocity=velocity
         self.precision=velocity.dtype.name
         self.refinement=refinement
@@ -169,8 +176,8 @@ class Solver:
     precision='float32' requires an FP32-capable CUDA plugin and an adaptive
     strategy. It uses FP32 secular evaluation and returns float32 velocities.
     group_velocity=True adds FP64 groups without altering reported phase roots.
-    frequency_strategy='anchor_continuation' is opt-in CPU/CUDA balanced/fast
-    prediction on at least eight unique periods. Balanced and fast screen adjacent
+    frequency_strategy='auto' selects independent search or anchor continuation
+    from the model, period grid and selected device. Balanced and fast screen adjacent
     phase curves by default and independently recheck suspicious traces in FP64.
     """
     def __init__(self,nc=512,cmin=None,cmax=None,c_tol_rel=None,f_accept=1.,block=256,
@@ -178,7 +185,8 @@ class Solver:
                  *,backend="auto",device=0,threads=None,profile=False,accuracy=None,
                  adaptive_period_threshold=None,close_root_rtol=.005,sampling_rtol=None,secular=None,
                  refinement=None,love_strategy="phase",precision="float64",group_velocity=False,
-                 group_rtol=.001,frequency_strategy="independent",anchor_stride=4,continuity_check=True):
+                 group_rtol=.001,frequency_strategy=None,anchor_stride=4,continuity_check=True,
+                 phase_kernels=False,eigenfunctions=False,depths=None,identify_modes=False):
         if backend not in ("auto","cpu","cuda"):raise ValueError("backend must be auto, cpu or cuda")
         if search_strategy not in ("shape_adaptive","qe_adaptive","uniform"):raise ValueError("invalid search_strategy")
         if not isinstance(continuity_check,(bool,np.bool_)):raise ValueError("continuity_check must be boolean")
@@ -187,11 +195,19 @@ class Solver:
         if (not np.isscalar(group_rtol) or isinstance(group_rtol,(str,bytes,bool,np.bool_))
                 or np.iscomplexobj(group_rtol) or not np.isfinite(group_rtol) or not 0<group_rtol<1):
             raise ValueError("group_rtol must be finite and between 0 and 1")
-        if frequency_strategy not in ("independent","anchor_continuation"):
-            raise ValueError("frequency_strategy must be independent or anchor_continuation")
+        if frequency_strategy is None:
+            frequency_strategy = "independent" if search_strategy == "uniform" else "auto"
+        self.phase_kernels = _modal.kernel_parameters(phase_kernels)
+        self.eigenfunctions = _modal.boolean_option("eigenfunctions", eigenfunctions)
+        self.identify_modes = _modal.boolean_option("identify_modes", identify_modes)
+        self.depths = _modal.depth_grid(depths)
+        if self.depths is not None:
+            self.eigenfunctions = True
+        if frequency_strategy not in ("auto","independent","anchor_continuation"):
+            raise ValueError("frequency_strategy must be auto, independent or anchor_continuation")
         if not isinstance(anchor_stride,(int,np.integer)) or isinstance(anchor_stride,(bool,np.bool_)) or anchor_stride<2:
             raise ValueError("anchor_stride must be an integer of at least 2")
-        if search_strategy=="uniform" and (group_velocity or frequency_strategy!="independent"):
+        if search_strategy=="uniform" and (group_velocity or frequency_strategy=="anchor_continuation"):
             raise NotImplementedError("group velocity and frequency continuation require an adaptive solver")
         self.group_velocity=bool(group_velocity);self.group_rtol=float(group_rtol)
         self.frequency_strategy=frequency_strategy;self.anchor_stride=int(anchor_stride)
@@ -243,7 +259,12 @@ class Solver:
         self.profile=bool(profile);self.sampling_rtol=float(sampling_rtol)
         self.accuracy=accuracy;self.adaptive_period_threshold=adaptive_period_threshold;self.close_root_rtol=float(close_root_rtol);self.secular=secular
         self._engine=None;self._engine_key=None;self._key=None;self._module=None;self._legacy=None;self._calls=0;self._last_stats=None
+        self._engine_bytes = 0
+        self._review_solver = None
+        self._review_settings = None
         self.last_result=None
+        self._hardware_key=None
+        self._hardware=None
         self._lock=threading.RLock()
 
     def _resolved_secular(self,backend):
@@ -251,6 +272,13 @@ class Solver:
         if self.search_strategy=="uniform" or backend=="cpu":return "dunkin"
         if backend=="cuda":return "fast"
         return None
+
+    def _cuda_frequency_hardware(self):
+        key = (self._module, self.device)
+        if key != self._hardware_key:
+            self._hardware = self._module._frequency_hardware(self.device)
+            self._hardware_key = key
+        return self._hardware
 
     def _select(self):
         if self.backend=="cpu":return "cpu","explicit CPU selection"
@@ -271,7 +299,27 @@ class Solver:
 
     def __call__(self,thickness,vp,vs,rho,periods,nmodes=5,wave="rayleigh",names=None):
         if not self._lock.acquire(blocking=False):raise RuntimeError("a Solver instance cannot be used concurrently; create one instance per caller")
-        try:return self._solve(thickness,vp,vs,rho,periods,nmodes,wave,names)
+        previous = self.last_result, self._last_stats, self._calls, self._key
+        try:
+            result = self._solve(thickness,vp,vs,rho,periods,nmodes,wave,names)
+            if self.phase_kernels or self.eigenfunctions or self.identify_modes:
+                stage = time.perf_counter()
+                models = _models(thickness,vp,vs,rho)
+                native = _cpu if result.backend_used == "cpu" else self._module
+                _modal.attach(self, result, models, native)
+                if self.precision=="float32" and self.accuracy=="high":
+                    _modal.reconcile_repeated_roots(self,result,models,native)
+                if self.profile:
+                    timings = self._last_stats.setdefault("timings_s", {})
+                    timings["modal_outputs"] = time.perf_counter() - stage
+                    timings["solver_total"] = timings.get("solver_total",0.) + timings["modal_outputs"]
+                self._last_stats["review_workspace_bytes"] = self._review_bytes
+                self._last_stats["resident_workspace_bytes"] = self._engine_bytes+self._review_bytes
+            return result
+        except Exception:
+            self._drop_reviewer()
+            self.last_result, self._last_stats, self._calls, self._key = previous
+            raise
         finally:self._lock.release()
 
     def _solve(self,thickness,vp,vs,rho,periods,nmodes=5,wave="rayleigh",names=None,*,_bounds=None,_reserved=0,_owner=None,_row_periods=None):
@@ -308,8 +356,8 @@ class Solver:
             old=self._legacy(h,a,b,r,per,nmodes,wave)
             bounds=_cpu.bounds(h,a,b,r,0,.2 if self.cmin is None else self.cmin,self.cmax)
             flags=old.trace_flags.copy()|TRACE_RANGE_TRUNCATED
-            result=DispersionBatch(old.phase_velocity,per,nmodes,wave,flags,np.full((B,per.size),-2,dtype=np.int32),np.sum(old.mode_mask,axis=1,dtype=np.int32),bounds,backend,reason,accuracy="uniform",close_root_rtol=self.close_root_rtol,search_strategy="uniform",secular="dunkin",refinement="legacy")
-            self._last_stats=dict(self._legacy.stats(),accuracy="uniform",precision=result.precision,close_root_rtol=self.close_root_rtol,secular="dunkin",secular_kernel="dunkin",refinement="legacy",love_strategy=None,group_velocity=False,group_rtol=self.group_rtol,frequency_strategy="independent",frequency_strategy_used="independent",frequency_strategy_reason=result.frequency_strategy_reason,anchor_stride=self.anchor_stride);self._calls+=1;self.last_result=result
+            result=DispersionBatch(old.phase_velocity,per,nmodes,wave,flags,np.full((B,per.size),-2,dtype=np.int32),np.sum(old.mode_mask,axis=1,dtype=np.int32),bounds,backend,reason,accuracy="uniform",close_root_rtol=self.close_root_rtol,search_strategy="uniform",secular="dunkin",refinement="legacy",frequency_strategy=self.frequency_strategy,frequency_strategy_reason="legacy uniform grid uses independent frequency search")
+            self._last_stats=dict(self._legacy.stats(),accuracy="uniform",precision=result.precision,close_root_rtol=self.close_root_rtol,secular="dunkin",secular_kernel="dunkin",refinement="legacy",love_strategy=None,group_velocity=False,group_rtol=self.group_rtol,frequency_strategy=self.frequency_strategy,frequency_strategy_used="independent",frequency_strategy_reason=result.frequency_strategy_reason,anchor_stride=self.anchor_stride);self._calls+=1;self.last_result=result
             return result
         input_periods = per
         unique_periods = per
@@ -317,13 +365,13 @@ class Solver:
         # CUDA high FP32 budgets its FP64 repairs by the native trace count.
         preserve_grid = backend == "cuda" and self.precision == "float32" and self.accuracy == "high"
         if not preserve_grid and per.size > 1 and not np.all(per[1:] > per[:-1]):
-            needs_sorted = (self.frequency_strategy == "anchor_continuation" and
+            needs_sorted = (self.frequency_strategy != "independent" and
                             self.accuracy != "high" and per.size >= 8)
             if needs_sorted or not np.all(per[1:] < per[:-1]):
                 unique_periods, inverse = np.unique(per, return_inverse=True)
         continuation=False
         frequency_reason="independent frequency search requested"
-        if self.frequency_strategy=="anchor_continuation":
+        if self.frequency_strategy!="independent":
             if self.accuracy=="high":frequency_reason="high accuracy retains independent search"
             elif backend=="cpu" and not getattr(_cpu,"SUPPORTS_CONTINUATION",False):
                 frequency_reason="CPU extension lacks continuation support"
@@ -334,11 +382,9 @@ class Solver:
                 else:
                     continuation=True
                     frequency_reason=f"{backend.upper()} anchor continuation on sorted unique periods"
-        if continuation or unique_periods.size < per.size:
+        eligible_for_continuation = continuation
+        if unique_periods.size < per.size:
             per = unique_periods
-        else:
-            inverse = None  # Keep the caller's order for independent, all-unique grids.
-        frequency_used="anchor_continuation" if continuation else "independent"
         stage=time.perf_counter() if self.profile else 0.
         bounds=_cpu.bounds(h,a,b,r,int(wave=="love"),self.cmin,self.cmax) if _bounds is None else _bounds
         if self.profile:timings['bounds']=time.perf_counter()-stage
@@ -360,15 +406,66 @@ class Solver:
                 cost+=16  # One pinned and one device double per verification row.
             if self.precision == "float32":
                 cost += (6 * L + 1) * np.dtype(np.float32).itemsize
-        if self.group_velocity:cost+=per.size*nmodes*(24 if backend=="cuda" else 28)
-        if continuation:cost+=per.size*(16*(nmodes+2)+8+(24*L if backend=="cuda" else 0))
+        group_cost=per.size*nmodes*(24 if backend=="cuda" else 28)
+        if self.group_velocity:cost+=group_cost
         budget=self.workspace_bytes
+        anchor_workspace=0
+        if continuation:
+            cont_cost=per.size*(16*(nmodes+2)+8+(24*L if backend=="cuda" else 0))
+            cont_fixed=0
+            if backend=="cpu":
+                cont_cost+=96*L
+                cont_fixed=self.threads*32*(nmodes+2)
+                anchor_bytes=getattr(_cpu, "ANCHOR_COEFFICIENT_BYTES_PER_LAYER", 0)
+                if anchor_bytes:
+                    anchor_workspace=self.threads*(anchor_bytes*L+7*32)
+            if self.frequency_strategy == "auto":
+                # A large user batch split into single-model chunks has the
+                # same native parallelism as a single-model call.
+                # Use the same routing capacity with or without optional group
+                # output. Actual allocations below include only requested arrays.
+                dispatch_cost=cost+cont_cost+(0 if self.group_velocity else group_cost)
+                available=budget-fixed-cont_fixed
+                if available>=dispatch_cost+anchor_workspace:
+                    available-=anchor_workspace
+                batch_size=min(B,self.chunk_size or B,available//dispatch_cost)
+                if batch_size<1:
+                    continuation=False
+                    frequency_reason="independent search fits a smaller workspace"
+                elif self.accuracy == "fast":
+                    frequency_reason="fast accuracy retains anchor continuation for its relaxed root tolerances"
+                elif (backend == "cuda" and self.precision == "float32" and wave == "rayleigh"
+                      and self.search_strategy == "qe_adaptive"):
+                    frequency_reason="FP32 Rayleigh qe_adaptive retains anchor confirmation for multi-root traces"
+                else:
+                    options=dict(batch_size=batch_size,layers=L,periods=unique_periods,
+                                 nmodes=nmodes,wave=wave,wet=bool(np.any(b[:,0]==0.)),
+                                 group_velocity=self.group_velocity,anchor_stride=self.anchor_stride)
+                    if backend=="cpu":
+                        continuation,frequency_reason=choose_cpu(**options)
+                    else:
+                        sm_count,fp_ratio=self._cuda_frequency_hardware()
+                        continuation,frequency_reason=choose_cuda(**options,precision=self.precision,
+                                                                  sm_count=sm_count,fp32_to_fp64=fp_ratio)
+            if continuation:
+                fixed+=cont_fixed
+                cost+=cont_cost
+            else:
+                anchor_workspace=0
+        if continuation:
+            per=unique_periods
+        elif unique_periods.size==input_periods.size:
+            inverse=None  # Independent all-unique grids keep their native order.
+        frequency_used="anchor_continuation" if continuation else "independent"
         if _owner is not None and _owner._engine is not None:
             if budget-_reserved >= fixed+cost:
                 budget-=_reserved
             else:
                 # Share the caller's native workspace budget with compact FP64 review.
-                _owner.close()
+                _owner._release_engine()
+        cache_anchors=anchor_workspace>0 and fixed+cost+anchor_workspace<=budget
+        if cache_anchors:
+            fixed+=anchor_workspace
         limit=(budget-fixed)//cost
         capacity=min(B,limit,self.chunk_size or B)
         if capacity<1:raise MemoryError("workspace_bytes is too small for one model and the backend's fixed workspace; increase the budget or reduce threads")
@@ -376,13 +473,15 @@ class Solver:
         resolved_threshold=(float(self.adaptive_period_threshold) if self.adaptive_period_threshold is not None
                             else (1.0 if self.accuracy in ("balanced","auto") else (0.63 if self.accuracy=="fast" else 0.0)))
         native_sampling=(-1. if self._auto_sampling and self.sampling_rtol==.01 else self.sampling_rtol)
-        key=(backend,self.device,self.threads,capacity,L,per.size,int(nmodes),self.accuracy,threshold,self.close_root_rtol,self.search_strategy,native_sampling,secular,self.refinement,self.love_strategy,self.precision,self.group_velocity,self.group_rtol,self.frequency_strategy,continuation,self.anchor_stride)
+        key=(backend,self.device,self.threads,capacity,L,per.size,int(nmodes),self.accuracy,threshold,self.close_root_rtol,self.search_strategy,native_sampling,secular,self.refinement,self.love_strategy,self.precision,self.group_velocity,self.group_rtol,self.frequency_strategy,continuation,self.anchor_stride,cache_anchors)
         # Preserve the high-water capacity for short tail batches. Never retain
         # an allocation that exceeds a subsequently reduced budget/chunk cap.
         compatible=(self._engine_key is not None and self._engine_key[:3]==key[:3]
                     and self._engine_key[4:]==key[4:] and capacity<=self._engine_key[3]
                     <=min(limit,self.chunk_size or limit))
         allocated=not compatible
+        if compatible and self._engine_bytes+self._review_bytes > budget:
+            self._drop_reviewer()
         stage=time.perf_counter() if self.profile else 0.
         if allocated:
             self.close()
@@ -394,12 +493,20 @@ class Solver:
                       native_sampling, secular_code, refinement_code, phase_code)
             if backend == "cpu":
                 self._engine = _cpu.CpuSolver(self.threads, *config)
+                if anchor_workspace and not cache_anchors:
+                    self._engine.use_anchor_coefficients(False)
             else:
                 self._engine = self._module.QeSolver(capacity, L, per.size, int(nmodes), *config,
                                                     self.precision=="float32",self.group_velocity,self.group_rtol,
                                                     continuation,self.anchor_stride)
             self._engine_key=key
+            self._engine_bytes=int(fixed+capacity*cost)
         else:capacity=self._engine_key[3]
+        if backend == "cuda" and self.precision == "float32" and self.frequency_strategy == "auto":
+            self._engine.set_sparse_fp64_check(
+                eligible_for_continuation and not continuation and wave == "rayleigh"
+            )
+        review_at_start=self._review_bytes
         if self.profile:timings['engine_prepare']=time.perf_counter()-stage
         stage=time.perf_counter() if self.profile else 0.
         velocity=np.empty((B,nmodes,per.size),dtype=self.precision);flags=np.empty((B,per.size),dtype=np.uint32)
@@ -407,7 +514,7 @@ class Solver:
         group_velocity=np.empty(velocity.shape,dtype=np.float64) if self.group_velocity else None
         group_flags=np.empty(velocity.shape,dtype=np.uint32) if self.group_velocity else None
         prediction_flags=(np.full((B,per.size),int(PredictionFlag.BYPASSED),dtype=np.uint32)
-                          if self.frequency_strategy=="anchor_continuation" else None)
+                          if self.frequency_strategy!="independent" else None)
         canonical_lower = (True,) if (self.precision == "float32" and self.cmin is None and
                                       getattr(self._module, "SUPPORTS_CANONICAL_LOWER", False)) else ()
         if self.profile:timings['output_allocate']=time.perf_counter()-stage
@@ -452,11 +559,16 @@ class Solver:
                     continuity_flags[search_failure] |= int(ContinuityFlag.SEARCH)
                     suspect = True
             stats.update(continuity_suspected=0,continuity_local_searches=0,continuity_full_searches=0,
-                         continuity_repaired=0,continuity_unresolved=0,continuity_evaluations=0)
+                         continuity_repaired=0,continuity_unresolved=0,continuity_evaluations=0,
+                         continuity_love_short_checks=0,continuity_love_short_skipped=0,
+                         continuity_verifier_allocations=0,continuity_verifier_reuses=0)
             if suspect:
                 _continuity.review(self,backend,(h,a,b,r),per,wave,bounds,velocity,flags,levels,counts,
                                    group_velocity,group_flags,continuity_flags,stats,fixed+capacity*cost)
-            if self.profile:timings["continuity"]=time.perf_counter()-stage
+            if self.profile:
+                timings["continuity"]=time.perf_counter()-stage
+                for name in ("continuity_love_short_count","continuity_local_review","continuity_full_review","continuity_mixed_review"):
+                    timings[name]=stats.pop(name+"_s",0.)
         if self.accuracy=="auto":
             stats["auto_relaxed_traces"]=int(np.count_nonzero(flags & TRACE_AUTO_RELAXED))
             stats["sampling_rtol_max"]=None if self.search_strategy!="shape_adaptive" else (.05 if native_sampling<0 else native_sampling)
@@ -485,7 +597,12 @@ class Solver:
                      period_threshold=resolved_threshold,early_acceptance_enabled=False,approximate_search_enabled=self.accuracy in _APPROXIMATE_ACCURACIES,velocity_step_rtol=(None if self.search_strategy=="shape_adaptive" else self.close_root_rtol*(.5 if self.accuracy in ("balanced","auto") else 1.) if self.accuracy!="high" else None),close_root_rtol=self.close_root_rtol,refinement_tolerance=self.c_tol_rel,chunks=chunks,threads=self.threads if backend=="cpu" else 0)
         stats.update(approximate_traces=int(np.count_nonzero(flags&TRACE_APPROXIMATE_SEARCH)),close_root_risk_traces=int(np.count_nonzero(flags&TRACE_CLOSE_ROOT_RISK)))
         stats['close_cluster_leaf_rtol']=self.close_root_rtol*(.5 if self.accuracy in ("balanced","auto") else 1.) if self.search_strategy=="shape_adaptive" and self.accuracy!="high" else None
-        stats.update(workspace_bytes=int(fixed+capacity*cost),workspace_budget_bytes=self.workspace_bytes)
+        phase_bytes=int(fixed+capacity*cost)
+        resident_bytes=self._engine_bytes+self._review_bytes
+        stats.update(primary_workspace_bytes=phase_bytes,review_workspace_bytes=self._review_bytes,
+                     resident_workspace_bytes=resident_bytes, workspace_budget_bytes=self.workspace_bytes,
+                     workspace_bytes=max(phase_bytes+review_at_start, resident_bytes,
+                                         stats.get('continuity_peak_workspace_bytes',0)))
         stats['shape_queue_reserved_bytes']=int(shape_queue_bytes*capacity*per.size)
         stats.update(capacity_models=int(capacity),engine_allocations=int(allocated))
         stats.update(group_velocity=self.group_velocity,group_rtol=self.group_rtol,
@@ -519,7 +636,7 @@ class Solver:
         secular=self.last_result.secular if self.last_result is not None else self._resolved_secular(backend)
         precision = self.last_result.precision if self.last_result is not None else self.precision
         precision_args = (True,) if precision == "float32" else ()
-        if backend=="cuda" and self.search_strategy=="uniform":return {"backend":"cuda","precision":"float32 scan / float64 refinement","accuracy":"uniform","secular":"dunkin","secular_kernel":"dunkin","refinement":"legacy","love_strategy":None,"group_velocity":False,"frequency_strategy":"independent","frequency_strategy_used":"independent","legacy":self._legacy.kernel_report()}
+        if backend=="cuda" and self.search_strategy=="uniform":return {"backend":"cuda","precision":"float32 scan / float64 refinement","accuracy":"uniform","secular":"dunkin","secular_kernel":"dunkin","refinement":"legacy","love_strategy":None,"group_velocity":False,"frequency_strategy":self.frequency_strategy,"frequency_strategy_used":"independent","frequency_strategy_reason":"legacy uniform grid uses independent frequency search","legacy":self._legacy.kernel_report()}
         secular_kernel=("sh" if self.last_result is not None and self.last_result.wave=="love"
                         else "dunkin_fast" if secular=="fast" else "dunkin" if secular=="dunkin" else None)
         resolved=(float(self.adaptive_period_threshold) if self.adaptive_period_threshold is not None
@@ -554,11 +671,28 @@ class Solver:
             report.update(search_kernel="shape_adaptive" if self.search_strategy == "shape_adaptive" else search_kernel,
                           threads=self.threads, module=_cpu.__file__)
         return actual(report)
+    @property
+    def _review_bytes(self):
+        return self._review_solver._engine_bytes if self._review_solver is not None else 0
+
+    def _drop_reviewer(self):
+        if self._review_solver is not None:
+            self._review_solver.close()
+        self._review_solver = self._review_settings = None
+
+    def _release_engine(self):
+        if self._engine is not None and hasattr(self._engine,"close"):
+            self._engine.close()
+        self._engine=None; self._engine_key=None; self._key=None
+        self._engine_bytes=0
+        if self._legacy is not None:
+            self._legacy.close()
+            self._legacy=None
+
     def close(self):
         with self._lock:
-            if self._engine is not None and hasattr(self._engine,"close"):self._engine.close()
-            self._engine=None;self._engine_key=None;self._key=None
-            if self._legacy is not None:self._legacy.close();self._legacy=None
+            self._drop_reviewer()
+            self._release_engine()
     def __enter__(self):return self
     def __exit__(self,*exc):self.close()
 

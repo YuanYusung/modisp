@@ -1,5 +1,25 @@
 # Changes
 
+## 0.6.0.dev3 (development)
+
+- Default to `frequency_strategy="auto"` on adaptive grids. Choose independent search or two-anchor continuation using the model, period spacing, resident batch and device throughput. Both explicit strategies remain available.
+- Confirm isolated fundamental roots on sparse CUDA FP32 Rayleigh traces when automatic dispatch switches an eligible grid to independent search.
+
+## 0.6.0.dev2 (development)
+
+- CUDA high-precision continuity review batches suspect rows with individual velocity bounds. A second full search runs only for rejected short windows. Profiling attributes mixed batches to a dedicated timer.
+- Share CPU anchor coefficients across roots and CUDA Rayleigh density coordinates across eligible periods. Reuse eigenfunction interface states on CPU and SM120, with the original SM80 assembly. Cache forward normalization data for phase kernels.
+
+## 0.6.0.dev1 (development)
+
+- Keep continuation as the default on eligible grids. Optimize anchor derivatives, signed-window verification and Love-wave guard counting. CPU and CUDA development distributions use private ABI 11.
+
+## 0.6.0.dev0 (development)
+
+- Enable two-anchor continuation by default for eligible adaptive grids and independently review extrapolation outliers at endpoints.
+- Add FP64 layerwise phase kernels, displacement and traction eigenfunctions, absolute mode orders and overlap-based branch tracking on CPU and CUDA.
+- Bump both packages to private ABI 10.
+
 ## 0.5.0 — 2026-11-26
 
 - Default to adaptive `auto` accuracy with FP64 phase arithmetic. Use

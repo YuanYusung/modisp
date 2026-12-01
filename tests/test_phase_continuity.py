@@ -157,3 +157,144 @@ def test_cuda_compacts_only_requested_model_period_pairs(chunk_size, monkeypatch
     for field in ('phase_velocity','group_velocity','group_velocity_flags','root_count',
                   'status','trace_flags','search_level','continuity_flags'):
         np.testing.assert_array_equal(getattr(packed, field), getattr(separate, field))
+
+
+@pytest.mark.parametrize("backend", ["cpu", "cuda"])
+def test_love_review_skips_short_window_and_reuses_storage(backend, monkeypatch):
+    import os
+    if backend == "cuda" and os.environ.get("MODISP_TEST_BACKEND") != "cuda":
+        pytest.skip("requires CUDA test run")
+    native = modisp._cpu if backend == "cpu" else modisp._load_cuda()
+    model = np.array([[1., 0.], [3., 6.], [1.5, 3.5], [2., 2.75]])
+    periods = [.1, .12, .15]
+    original = modisp._cpu.continuity_screen
+
+    def suspect(per, phase, predicted, check):
+        if len(per) == 3:
+            return np.array([[0, int(F.ENVELOPE), 0]], dtype=np.uint8), True
+        return original(per, phase, predicted, check)
+
+    monkeypatch.setattr(modisp._cpu, "continuity_screen", suspect)
+    opts = dict(backend=backend, threads=1, group_velocity=True, profile=True)
+    with modisp.Solver(**opts) as solver:
+        first = solver(*model, periods, nmodes=3, wave="love")
+        stats = solver.stats()
+        assert stats["continuity_love_short_skipped"] == stats["continuity_full_searches"] == 1
+        assert stats["continuity_local_searches"] == 0
+        assert stats["continuity_verifier_allocations"] == 1
+        changed = model.copy()
+        changed[3, 0] = 2.2
+        second = solver(*changed, periods, nmodes=3, wave="love")
+        assert not np.array_equal(first.phase_velocity, second.phase_velocity)
+        stats = solver.stats()
+        assert stats["continuity_verifier_reuses"] == 1
+        assert stats["continuity_verifier_allocations"] == 0
+        assert stats["continuity_love_short_skipped"] == 1
+        assert stats["resident_workspace_bytes"] <= stats["workspace_bytes"] <= solver.workspace_bytes
+        assert stats["timings_s"]["continuity_full_review"] > 0
+        assert solver._review_solver.last_result is None
+        with monkeypatch.context() as patch:
+            def fail(*args):
+                raise RuntimeError("interrupted witness")
+            patch.setattr(native, "_review_love_short_counts", fail)
+            with pytest.raises(RuntimeError, match="interrupted witness"):
+                solver(*changed, periods, nmodes=3, wave="love")
+        assert solver.last_result is second and solver.stats() == stats
+        assert solver.calls == 2 and solver._review_solver is None
+        third = solver(*changed, periods, nmodes=3, wave="love")
+        assert solver.stats()["continuity_verifier_allocations"] == 1
+    assert solver._engine_bytes == 0 and solver._review_bytes == 0
+    # Disable only the witness: the complete pre-optimization review must give
+    # exactly the same roots, groups, flags and public slot order.
+    monkeypatch.delattr(native, "_review_love_short_counts")
+    with modisp.Solver(**opts) as baseline:
+        reference = baseline(*changed, periods, nmodes=3, wave="love")
+        assert baseline.stats()["continuity_local_searches"] == baseline.stats()["continuity_full_searches"] == 1
+    for field in ("phase_velocity", "group_velocity", "group_velocity_flags", "trace_flags",
+                  "search_level", "root_count", "status", "continuity_flags"):
+        np.testing.assert_array_equal(getattr(reference, field), getattr(third, field))
+
+
+def test_love_count_uncertain_at_cutoff_or_endpoint_zero():
+    from scipy.optimize import brentq
+    h, vs, rho = [1., 0.], [1.5, 3.5], [2., 2.75]
+    period = .12
+    w = 2*np.pi/period
+    def traction(c):
+        q = np.sqrt(1./vs[0]**2-1./c**2)
+        s = np.sqrt(1./c**2-1./vs[1]**2)
+        return rho[1]*vs[1]**2*s*np.cos(w*q)-rho[0]*vs[0]**2*q*np.sin(w*q)
+    lower_root = brentq(traction, 1.5001, 1.505, xtol=2e-15)
+    upper_root = brentq(traction, 1.51, 1.518, xtol=2e-15)
+    grid = [(1.49,1.53), (lower_root,1.53), (1.49,upper_root), (1.49,np.nextafter(vs[-1],0.))]
+    packed = np.array([np.r_[h,vs,rho,period,lo,hi] for lo,hi in grid])
+    counts = modisp._cpu._review_love_short_counts(packed,2)
+    assert counts[0] == 2
+    assert np.all(counts[1:] < 0)
+
+
+def test_tight_budget_evicts_primary_or_verifier_before_modal_outputs(monkeypatch):
+    original = modisp._cpu.continuity_screen
+    def suspect(per, phase, predicted, check):
+        if len(per) == 3:
+            return np.array([[0, int(F.ENVELOPE), 0]], dtype=np.uint8), True
+        return original(per, phase, predicted, check)
+    monkeypatch.setattr(modisp._cpu, "continuity_screen", suspect)
+    model = np.array([[1.,0.],[3.,6.],[1.5,3.5],[2.,2.75]])
+    opts = dict(backend="cpu",threads=1,eigenfunctions=True,workspace_bytes=200*1024)
+    with modisp.Solver(**opts) as solver:
+        a = solver(*model,[.1,.12,.15],nmodes=3,wave="love")
+        assert a.continuity_flags[0,1] & F.REVIEWED and not (a.continuity_flags[0,1] & F.UNRESOLVED)
+        assert solver.stats()["workspace_bytes"] <= solver.workspace_bytes
+        b = solver(*model,[.1,.12,.15],nmodes=3,wave="love")
+        assert solver.stats()["resident_workspace_bytes"] <= solver.workspace_bytes
+        assert solver.stats()["workspace_bytes"] <= solver.workspace_bytes
+        np.testing.assert_array_equal(a.phase_velocity,b.phase_velocity)
+        np.testing.assert_array_equal(a.eigenfunctions["ut"],b.eigenfunctions["ut"])
+
+
+@pytest.mark.parametrize("max_rows", [4, 2])
+def test_mixed_review_retries_only_failed_short_rows(monkeypatch, max_rows):
+    """One short rejection retries; a rejected full row never reruns."""
+    from types import SimpleNamespace
+
+    rows = np.arange(4)
+    model = tuple(np.column_stack((rows, np.ones(4))) for _ in range(4))
+    bounds = np.tile([1., 5.], (4, 1))
+    phase = np.tile([1.2, 1.3], (4, 1))[:, :, None]
+    counts = np.array([[4], [4], [2], [2]], dtype=np.int32)
+    flags = np.full((4, 1), int(F.ENVELOPE), dtype=np.uint8)
+    calls = []
+    def high(self, h, vp, vs, rho, periods, guards, wave, **options):
+        ids = h[:, 0].astype(int)
+        is_short = options['_bounds'][:, 1] < 5.
+        calls.append((ids.tolist(), is_short.tolist()))
+        if len(ids) > max_rows:
+            raise MemoryError('simulated allocator limit')
+        self._last_stats = dict(evaluations=len(ids), engine_allocations=0, chunks=1)
+        return SimpleNamespace(
+            phase_velocity=np.tile([1.2, 1.3, 1.4, 1.5], (len(ids), 1))[:, :, None],
+            root_count=np.where(ids == 3, -1, np.where(is_short & (ids == 1), 2, 4))[:, None],
+            search_level=np.full((len(ids), 1), 8), search_bounds=options['_bounds'],
+            trace_flags=np.zeros((len(ids), 1), dtype=np.uint32))
+    monkeypatch.setattr(modisp.Solver, '_solve', high)
+    with modisp.Solver(profile=True, threads=1) as owner:
+        owner._module = SimpleNamespace(SUPPORTS_ROW_PERIODS=True)
+        stats = dict.fromkeys(('continuity_local_searches', 'continuity_full_searches', 'continuity_repaired',
+                               'continuity_evaluations', 'continuity_unresolved', 'continuity_verifier_allocations',
+                               'continuity_verifier_reuses'), 0)
+        modisp._continuity.review(owner, 'cuda', model, np.array([.2]), 'rayleigh', bounds, phase,
+                                  np.zeros_like(counts), np.zeros_like(counts), counts, None, None, flags, stats, 0)
+    assert calls[0] == ([0, 1, 2, 3], [True, True, False, False])
+    assert calls[-1] == ([1], [False])
+    assert stats['continuity_local_searches'] == 2
+    assert stats['continuity_full_searches'] == 3
+    assert stats['continuity_evaluations'] == 5
+    assert stats['continuity_unresolved'] == 1
+    assert stats['continuity_mixed_review_s'] > 0
+    np.testing.assert_array_equal(flags.ravel() & int(F.UNRESOLVED), [0, 0, 0, F.UNRESOLVED])
+    if max_rows == 4:
+        assert len(calls) == 2
+        assert stats.get('continuity_local_review_s', 0) == 0
+    else:
+        assert calls[1:3] == [([0, 1], [True, True]), ([2, 3], [False, False])]

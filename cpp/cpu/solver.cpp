@@ -6,6 +6,7 @@
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <functional>
 #include <exception>
 #include <map>
@@ -18,6 +19,10 @@
 #include "common/group_velocity.hpp"
 #include "cpu/continuation.hpp"
 
+#ifndef MD_CPU_ANCHOR_COEFFICIENTS
+#define MD_CPU_ANCHOR_COEFFICIENTS 0
+#endif
+
 namespace py=pybind11;
 #include "cpu/continuity_screen.hpp"
 using Array=py::array_t<double,py::array::c_style|py::array::forcecast>;
@@ -29,7 +34,10 @@ double seconds(Clock::time_point t){return std::chrono::duration<double>(Clock::
 const char *counter_names[]={"evaluations","extrema_proposals","brackets","adaptive_converged","dense_converged","unconverged","capacity_hits","near_cutoff","nonfinite","refinement_failed","searches","rejected_f","analytical_empty","range_empty","verification_traces","family_conflicts","early_accepts","verification_skipped","dense_coarse_accepted","dense_fine_escalated","trough_risks","shape_accepted","shape_subdivisions","shape_reused","shape_depth_limit","shape_work_limit","legacy_fallbacks","love_phase_accepted","love_phase_fallbacks",
   "continuation_anchor_traces","continuation_candidates","continuation_accepted","continuation_fallbacks",
   "continuation_audit_failed","continuation_evaluations","group_reused","continuation_derivative_roots",
-  "continuation_derivative_evaluations","continuation_prescreen_skipped_roots"};
+  "continuation_derivative_evaluations","continuation_prescreen_skipped_roots",
+  "continuation_window_evaluations","continuation_gap_evaluations",
+  "continuation_window_refinements","continuation_gap_intervals",
+  "continuation_density_inversions","continuation_density_coordinates_reused"};
 static_assert(sizeof(counter_names)/sizeof(*counter_names)==CPU_COUNTERS);
 extern "C" void md_dunkin_grid(const double*,const double*,const double*,const double*,int,int,const double*,int,double,double,int,double*);
 extern "C" void md_dunkin_grid_f32(const double*,const double*,const double*,const double*,int,int,const double*,int,double,double,int,double*);
@@ -63,12 +71,14 @@ class Pool {
 struct Model {
   md::Medium view;
   std::vector<double> ia,ib,irho,irho2,tx,tn,sx;
+  std::vector<md::ContinuationProbe> audit_probes;
   double seed,water_seed;
   bool sh_guide;
 };
 struct BracketRoot { double lo,hi,root; };
 struct Scratch {
   std::vector<BracketRoot> refined;
+  std::vector<md::ContinuationEdges> edges;
   std::vector<double> dense_values;
   int dense_cells=0;
   unsigned long long dense_cache_hits=0;
@@ -80,6 +90,7 @@ struct Scratch {
   md::Medium medium{};
   bool profile=false;
   double sample_s=0.,inverse_s=0.,sort_s=0.,refine_s=0.,adaptive_s=0.,dense_s=0.;
+  double window_s=0.,gap_s=0.;
   unsigned long long cache_hits=0,cache_misses=0;
   double sample_gap=0.;int risk=0;bool escalated=false;
   md::AccuracyPolicy policy{};
@@ -87,11 +98,55 @@ struct Scratch {
   Scratch(){points.reserve(CAP);extra.reserve(CAP);cache.reserve(CAP);merged.reserve(CAP);}
 };
 
-void prepare_trace(const Model &model,double omega,Scratch &w){
-  const int L=model.view.L;
-  for(int j=0;j<L;++j){w.ka[j]=omega/model.view.vp[j];w.kb[j]=model.view.vs[j]==0.?0.:omega/model.view.vs[j];const double z=model.view.vs[j]/omega;w.gammk[j]=2.*z*z;}
+inline void frequency_coefficients(const md::Medium &model,double omega,double *ka,double *kb,double *gammk){
+  for(int j=0;j<model.L;++j){
+    ka[j]=omega/model.vp[j];
+    kb[j]=model.vs[j]==0.?0.:omega/model.vs[j];
+    const double z=model.vs[j]/omega;
+    gammk[j]=2.*z*z;
+  }
+}
+
+inline void prepare_trace(const Model &model,double omega,Scratch &w){
+  frequency_coefficients(model.view,omega,w.ka.data(),w.kb.data(),w.gammk.data());
   w.medium=model.view;w.medium.ka=w.ka.data();w.medium.kb=w.kb.data();w.medium.gammk=w.gammk.data();
 }
+
+#if MD_CPU_ANCHOR_COEFFICIENTS
+// Richardson iteration uses the same fixed sequence of frequency offsets for
+// every root at this anchor. Each worker owns storage only for this solve.
+using AnchorBuffers=std::array<std::vector<double>,7>;
+struct AnchorStencil {
+  md::Medium central;
+  AnchorBuffers *buffers;
+  mutable std::array<bool,7> ready{};
+
+  double polish(double omega,double c,double lo,double hi,int &evaluations) const {
+    return md::group_polish(central,omega,c,lo,hi,evaluations);
+  }
+  md::GroupSamples sample(double omega,double c,double hc,double hw,int depth,int &evals) const {
+    const int L=central.L;
+    const double plus=omega*MD_EXP(hw),minus=omega*MD_EXP(-hw);
+    auto &storage=(*buffers)[depth];
+    if(!ready[depth]){
+      storage.resize(6*L);
+      double *p=storage.data(),*m=p+3*L;
+      frequency_coefficients(central,plus,p,p+L,p+2*L);
+      frequency_coefficients(central,minus,m,m+L,m+2*L);
+      ready[depth]=true;
+    }
+    auto shifted=[&](double w,const double *p){
+      md::Medium model=central;
+      model.ka=p;model.kb=p+L;model.gammk=p+2*L;
+      return md::shape_evaluate(model,w,c).g;
+    };
+    evals+=4;
+    return {md::shape_evaluate(central,omega,c*MD_EXP(hc)).g,
+            md::shape_evaluate(central,omega,c*MD_EXP(-hc)).g,
+            shifted(plus,storage.data()),shifted(minus,storage.data()+3*L)};
+  }
+};
+#endif
 
 void group_window(const double *roots,int nr,int j,double lower,double upper,double rtol,
                   double &lo,double &hi,unsigned &flag){
@@ -113,7 +168,7 @@ bool search_shape(const Model &model,double period,double lo,double hi,int K,dou
   if(auto_sampling)eta=.01;
   if(!exact)flags|=2048;
   w.roots.clear();++w.stats[10];
-  const double nlo=model.tn.front()/period,nhi=model.tn.back()/period;
+  const double nlo=model.tn.front()/period,nhi=model.tn[model.tx.size()-1]/period;
   const double start=std::floor(nlo/epsilon)+1.,need=std::ceil((nhi-nlo)/epsilon);
   if(!std::isfinite(need)){++w.stats[25];return false;}
   const double stop=nhi,covered=hi;
@@ -272,7 +327,7 @@ bool search_adaptive(const Model &model,double period,double lo,double hi,double
   if(!m.wave&&m.vs[0]==0.)point(model.water_seed);
   for(int j=1;j<=static_cast<int>(count);++j){
     const double target=(nlo+(j-(shifted?.5:0.))*step)/freq;
-    if(target<model.tn.back()){
+    if(target<model.tn[model.tx.size()-1]){
       const auto t=w.profile?Clock::now():Clock::time_point{};
       const double c=md::inverse_density(m,model.tx.data(),model.tn.data(),model.tx.size(),target);
       if(w.profile)w.inverse_s+=seconds(t);
@@ -409,8 +464,11 @@ class CpuSolver {
   int threads_;Pool pool;std::vector<Scratch> work;
   CpuContinuation plan;
   std::vector<Model> models;md::AccuracyPolicy policy_;
+  const bool reuse_density_=[]{const char *v=std::getenv("MODISP_CPU_DENSITY_COORDS");return v&&std::string(v)=="1";}();
+  bool share_anchor_coefficients_=true;
   bool shape_;double sampling_rtol_;int secular_,refinement_,love_phase_;
  public:
+  void use_anchor_coefficients(bool enable){share_anchor_coefficients_=enable;}
   CpuSolver(int threads,int accuracy,double period_threshold,double close_root_rtol,bool shape=false,double sampling_rtol=.001,int secular=0,int refinement=1,int love_phase=1):threads_(threads),pool(threads),work(threads),
     policy_(md::make_accuracy_policy(accuracy,period_threshold,close_root_rtol)),shape_(shape),sampling_rtol_(sampling_rtol),secular_(secular),refinement_(refinement),love_phase_(love_phase){if(refinement<0||refinement>2||love_phase<0||love_phase>1)throw py::value_error("invalid refinement or Love strategy");if(threads<1||threads>256)throw py::value_error("threads must be 1..256");if(secular<0||secular>1)throw py::value_error("secular must be 0 (dunkin) or 1 (fast)");}
   py::tuple run(Array h,Array vp,Array vs,Array rho,Array periods,Array bounds,int modes,int wave,bool automatic,double tol,double accept,bool profile=false,bool compute_group=false,double group_rtol=.001,bool canonical_lower=false,bool continuation=false,int anchor_stride=4){
@@ -454,13 +512,14 @@ class CpuSolver {
     double prepare_s=0.,solve_s=0.,group_s=0.,anchor_s=0.,slope_s=0.,target_s=0.;
     {
       py::gil_scoped_release release;
-      for(auto &w:work){w.stats.fill(0);w.profile=profile;w.policy=policy_;w.sample_gap=0.;w.risk=0;w.escalated=false;w.sample_s=w.inverse_s=w.sort_s=w.refine_s=w.adaptive_s=w.dense_s=0.;w.cache_hits=w.cache_misses=w.refinement_cache_hits=w.dense_cache_hits=0;
+      for(auto &w:work){w.stats.fill(0);w.profile=profile;w.policy=policy_;w.sample_gap=0.;w.risk=0;w.escalated=false;w.window_s=w.gap_s=w.sample_s=w.inverse_s=w.sort_s=w.refine_s=w.adaptive_s=w.dense_s=0.;w.cache_hits=w.cache_misses=w.refinement_cache_hits=w.dense_cache_hits=0;
         w.auto_relaxed_leaves=0;
         if(policy_.reuse_refinement)w.dense_values.reserve(32769);
         w.refinement_cache_limit=policy_.reuse_refinement?16*K:0;
         w.refined.reserve(w.refinement_cache_limit);
         for(auto *v:{&w.roots,&w.previous,&w.coarse,&w.full,&w.guarded})v->reserve(K);
-        w.ka.resize(L);w.kb.resize(L);w.gammk.resize(L);}
+        w.ka.resize(L);w.kb.resize(L);w.gammk.resize(L);
+        if(continuing)w.edges.resize(K);}
       auto stage_start=profile?Clock::now():Clock::time_point{};
       pool.run(B,[&](size_t i,int){
         auto &q=models[i];q.ia.resize(L);q.ib.resize(L);q.irho.resize(L);q.irho2.resize(L);const size_t off=i*L;
@@ -472,15 +531,31 @@ class CpuSolver {
         const int top=q.view.vs[0]==0.?1:0;
         q.seed=wave?q.view.vs[top]:md::rayleigh_reference(q.view.vp[top],q.view.vs[top]);
         q.water_seed=(!wave&&top)?md::scholte_reference(q.view.vp[0],q.view.rho[0],q.view.vp[1],q.view.vs[1],q.view.rho[1]):NAN;
+        if(continuing){
+          auto &probes=q.audit_probes;
+          probes.clear();probes.reserve(6*L);
+          int ordinal=0;
+          for(int j=0;j<L;++j)for(double v:{q.view.vp[j],q.view.vs[j]})
+            for(int side=-1;side<=1;++side,++ordinal){
+              const double c=v*(1.+side*1e-7);
+              if(c>lo&&c<hi)probes.push_back({c,ordinal});
+            }
+          std::sort(probes.begin(),probes.end(),[](const auto &a,const auto &b){
+            return a.speed<b.speed||(a.speed==b.speed&&a.ordinal<b.ordinal);
+          });
+          probes.erase(std::unique(probes.begin(),probes.end(),[](const auto &a,const auto &b){
+            return a.speed==b.speed;
+          }),probes.end());
+        }
         if(shape_ || continuing || policy_.accuracy==md::Accuracy::High){
-          q.tx.clear();q.tn.clear();q.tx.reserve(129+2*L);q.tn.reserve(129+2*L);
+          q.tx.clear();q.tn.clear();q.tx.reserve(129+2*L);q.tn.reserve(129+2*L+(shape_&&continuing&&reuse_density_?31:0));
           for(int j=0;j<129;++j)q.tx.push_back(lo+(hi-lo)*j/128.);
           for(int j=0;j<L;++j)for(double c:{q.view.vp[j],q.view.vs[j]})if(c>lo&&c<hi)q.tx.push_back(c);
           std::sort(q.tx.begin(),q.tx.end());q.tx.erase(std::unique(q.tx.begin(),q.tx.end()),q.tx.end());
           for(double c:q.tx)q.tn.push_back(md::density_base(q.view,c));
         }
         if(shape_){
-          q.sx.clear();q.sx.reserve(6*L+174);q.sx.push_back(lo);q.sx.push_back(hi);
+          q.sx.clear();q.sx.reserve(6*L+174-(continuing&&reuse_density_?31:0));q.sx.push_back(lo);q.sx.push_back(hi);
           auto seed=[&](double c){if(c>lo&&c<hi&&std::isfinite(c))q.sx.push_back(c);};
           const double model_lower=automatic&&canonical_lower?lo:md::automatic_lower(q.view);
           const double anchor=model_lower>0.&&std::isfinite(model_lower)?std::fmin(lo,model_lower):lo;
@@ -618,8 +693,37 @@ class CpuSolver {
           plan.safe[slot]=md::continuation_source_safe(roots,nr,K,flags_data[t],policy_.close_root_rtol);
         });
         if(profile){anchor_s=seconds(phase_start);phase_start=Clock::now();}
+#if MD_CPU_ANCHOR_COEFFICIENTS
+        std::vector<AnchorBuffers> anchor_buffers(share_anchor_coefficients_ ? threads_ : 0);
+#endif
         pool.run(static_cast<size_t>(B)*na,[&](size_t slot,int id){
           const int i=slot/na,s=slot%na,f=plan.anchors[s];
+          if(!s&&reuse_density_){
+            // The density table is complete before tangent jobs begin. Only
+            // this job writes its model's suffix, and targets start after join.
+            // Adaptive shape seeds require at most 6*L+133 entries outside high
+            // accuracy, so 31 reserved doubles can move to the density table.
+            auto &q=models[i];
+            const auto nt=q.tx.size();
+            if(nt&&q.tn.size()==nt&&q.tn.capacity()>=nt+31){
+              int uses=0;
+              for(int k=1;k<na&&uses<2;++k){
+                const size_t left=static_cast<size_t>(i)*nf+plan.anchors[k-1];
+                const int nr=counts_data[left];
+                if(nr>0&&nr<K&&nr==counts_data[static_cast<size_t>(i)*nf+plan.anchors[k]]&&
+                   plan.safe[slot+k-1]&&plan.safe[slot+k])uses+=plan.anchors[k]-plan.anchors[k-1]-1;
+              }
+              if(uses>=2){
+                const double lo=bounds.data()[2*i],hi=bounds.data()[2*i+1];
+                const double nlo=md::density_base(q.view,lo),nhi=md::density_base(q.view,hi);
+                if(nhi>nlo){
+                  q.tn.resize(nt+31);
+                  if(profile)work[id].stats[CONT_DENSITY_INVERSIONS]+=31;
+                  for(int n=1;n<32;++n)q.tn[nt+n-1]=md::inverse_density(q.view,q.tx.data(),q.tn.data(),nt,nlo+(nhi-nlo)*n/32.);
+                }
+              }
+            }
+          }
           const size_t t=static_cast<size_t>(i)*nf+f;
           const int nr=counts_data[t];
           const auto usable=[&](int other){
@@ -633,17 +737,35 @@ class CpuSolver {
           }
           const auto &model=models[i];
           const double omega=md::two_pi<double>()/p[f],*roots=plan.roots.data()+slot*K;
+          prepare_trace(model,omega,work[id]);
+#if MD_CPU_ANCHOR_COEFFICIENTS
+          AnchorStencil stencil{work[id].medium,share_anchor_coefficients_ ? &anchor_buffers[id] : nullptr};
+          stencil.central.refinement=1;
+#endif
           plan.differentiated[slot]=1;
+          bool missing_slope=false;
           for(int j=0;j<nr;++j){
             double lo,hi;unsigned flag;
             group_window(roots,nr,j,bounds.data()[2*i],bounds.data()[2*i+1],policy_.close_root_rtol,lo,hi,flag);
-            const auto g=md::group_velocity(model.view,omega,roots[j],lo,hi,group_rtol,policy_.close_root_rtol);
+            const auto g=
+#if MD_CPU_ANCHOR_COEFFICIENTS
+                stencil.buffers && nr>1 ? md::group_from_stencil(stencil,omega,roots[j],lo,hi,group_rtol) :
+#endif
+                md::prepared_group_velocity(work[id].medium,omega,roots[j],lo,hi,group_rtol);
             ++stats[CONT_DERIVATIVE_ROOTS];stats[CONT_DERIVATIVE_EVALS]+=g.evaluations;
             stats[CONT_EVALS]+=g.evaluations;
             if(!g.flags)plan.slopes[slot*K+j]=g.slope;
+            missing_slope|=g.flags!=0 || !std::isfinite(g.slope);
             if(compute_group&&j<modes){
               const size_t cell=(static_cast<size_t>(i)*modes+j)*nf+f;
               group_data[cell]=g.velocity;group_flag_data[cell]=g.flags;
+            }
+            // Prediction always stops at the first unavailable tangent. Earlier
+            // crossings still produce their original review flags. Remaining
+            // requested group velocities are independent of tangent eligibility.
+            if(missing_slope&&(!compute_group||j+1>=modes)){
+              stats[CONT_PRESCREEN_SKIPPED_ROOTS]+=nr-j-1;
+              break;
             }
           }
         });
@@ -672,12 +794,28 @@ class CpuSolver {
               const double omega=md::two_pi<double>()/p[f],seeds[]={model.seed,model.water_seed};
               prepare_trace(model,omega,w);
               w.coarse.resize(nr);w.guarded.resize(nr);
-              bool audited=false;
-              reason=md::continuation_roots(w.medium,omega,dl,dr,lo,hi,w.previous.data(),w.roots.data(),
-                         nr,K,tol,accept,policy_.close_root_rtol,model.tx.data(),model.tn.data(),
-                         static_cast<int>(model.tx.size()),seeds,w.coarse.data(),w.guarded.data(),
-                         w.stats[CONT_EVALS],audited);
-              if(audited)flags|=md::P_AUDIT;
+              const auto start=profile?Clock::now():Clock::time_point{};
+              auto &evals=w.stats[CONT_EVALS];
+              const auto before=evals;
+              reason=md::continuation_windows(w.medium,omega,dl,dr,lo,hi,w.previous.data(),w.roots.data(),
+                         nr,tol,love_phase_,accept,policy_.close_root_rtol,w.coarse.data(),w.guarded.data(),evals,w.edges.data(),
+                         profile?&w.stats[CONT_WINDOW_REFINEMENTS]:nullptr);
+              w.stats[CONT_WINDOW_EVALS]+=evals-before;
+              if(profile)w.window_s+=seconds(start);
+              if(!reason){
+                const auto gap_start=profile?Clock::now():Clock::time_point{};
+                const auto before_gaps=evals;
+                flags|=md::P_AUDIT;
+                reason=md::continuation_gaps(w.medium,omega,lo,hi,w.coarse.data(),w.guarded.data(),nr,K,
+                           model.tx.data(),model.tn.data(),static_cast<int>(model.tx.size()),seeds,
+                           model.audit_probes.data(),static_cast<int>(model.audit_probes.size()),evals,w.edges.data(),
+                           profile?&w.stats[CONT_GAP_INTERVALS]:nullptr,
+                           model.tn.size()>model.tx.size()?model.tn.data()+model.tx.size():nullptr,
+                           profile?&w.stats[CONT_DENSITY_INVERSIONS]:nullptr,
+                           profile?&w.stats[CONT_DENSITY_REUSED]:nullptr);
+                w.stats[CONT_GAP_EVALS]+=evals-before_gaps;
+                if(profile)w.gap_s+=seconds(gap_start);
+              }else if(reason&md::P_AUDIT_FAILED)flags|=md::P_AUDIT;
               if(reason&md::P_AUDIT_FAILED)++w.stats[CONT_AUDIT_FAILED];
             }
           }
@@ -729,7 +867,8 @@ class CpuSolver {
         if(profile)group_s=seconds(stage_start);
       }
     }
-    py::dict stats;for(int j=0;j<(continuation?CPU_COUNTERS:CONT_ANCHORS);++j){unsigned long long v=0;for(auto&w:work)v+=w.stats[j];stats[counter_names[j]]=v;}
+    const int nstats=continuation?(profile?CPU_COUNTERS:CONT_WINDOW_REFINEMENTS):CONT_ANCHORS;
+    py::dict stats;for(int j=0;j<nstats;++j){unsigned long long v=0;for(auto&w:work)v+=w.stats[j];stats[counter_names[j]]=v;}
     stats["threads"]=threads_;stats["strategy"]="qe_adaptive";
     stats["accuracy"]=md::accuracy_name(policy_.accuracy);
     if(policy_.accuracy==md::Accuracy::Auto){
@@ -756,6 +895,10 @@ class CpuSolver {
       if(continuing){
         timing["continuation_anchor_search"]=anchor_s;timing["continuation_derivatives"]=slope_s;
         timing["continuation_targets_including_fallback"]=target_s;
+        double windows=0.,gaps=0.;
+        for(const auto &w:work){windows+=w.window_s;gaps+=w.gap_s;}
+        timing["continuation_windows_worker"]=windows;
+        timing["continuation_gaps_worker"]=gaps;
       }
       stats["timings_s"]=timing;stats["cache_hits"]=hits;stats["cache_misses"]=misses;}
     py::dict extras;
@@ -767,9 +910,14 @@ class CpuSolver {
 };
 
 void bind_review_groups(py::module_ &m);
+void bind_eigenfunctions(py::module_ &);
+void bind_phase_kernels(py::module_ &);
 PYBIND11_MODULE(_cpu,m){
   bind_review_groups(m);
-  m.attr("ABI_VERSION")=9;m.attr("VERSION")="0.5.0";
+  bind_eigenfunctions(m);
+  bind_phase_kernels(m);
+  m.attr("ANCHOR_COEFFICIENT_BYTES_PER_LAYER")=MD_CPU_ANCHOR_COEFFICIENTS ? 7*6*sizeof(double) : 0;
+  m.attr("ABI_VERSION")=11;m.attr("VERSION")="0.6.0.dev3";
   m.attr("SUPPORTS_CANONICAL_LOWER")=true;
   m.attr("SUPPORTS_AUTO_ACCURACY")=true;
   m.def("continuity_screen",&continuity_screen<float>,py::arg("periods").noconvert(),
@@ -777,7 +925,7 @@ PYBIND11_MODULE(_cpu,m){
   m.def("continuity_screen",&continuity_screen<double>,py::arg("periods").noconvert(),
         py::arg("phase").noconvert(),py::arg("prediction"),py::arg("bilateral"));
   m.attr("SUPPORTS_CONTINUATION")=true;
-  py::class_<CpuSolver>(m,"CpuSolver").def(py::init<int,int,double,double,bool,double,int,int,int>(),py::arg("threads"),py::arg("accuracy")=0,py::arg("period_threshold")=0.,py::arg("close_root_rtol")=.005,py::arg("shape")=false,py::arg("sampling_rtol")=.001,py::arg("secular")=0,py::arg("refinement")=1,py::arg("love_phase")=1).def("run",&CpuSolver::run,py::arg("thickness"),py::arg("vp"),py::arg("vs"),py::arg("rho"),py::arg("periods"),py::arg("bounds"),py::arg("nmodes"),py::arg("wave"),py::arg("automatic"),py::arg("tol"),py::arg("accept"),py::arg("profile")=false,py::arg("group_velocity")=false,py::arg("group_rtol")=.001,py::arg("canonical_lower")=false,py::arg("continuation")=false,py::arg("anchor_stride")=4);
+  py::class_<CpuSolver>(m,"CpuSolver").def(py::init<int,int,double,double,bool,double,int,int,int>(),py::arg("threads"),py::arg("accuracy")=0,py::arg("period_threshold")=0.,py::arg("close_root_rtol")=.005,py::arg("shape")=false,py::arg("sampling_rtol")=.001,py::arg("secular")=0,py::arg("refinement")=1,py::arg("love_phase")=1).def("use_anchor_coefficients",&CpuSolver::use_anchor_coefficients).def("run",&CpuSolver::run,py::arg("thickness"),py::arg("vp"),py::arg("vs"),py::arg("rho"),py::arg("periods"),py::arg("bounds"),py::arg("nmodes"),py::arg("wave"),py::arg("automatic"),py::arg("tol"),py::arg("accept"),py::arg("profile")=false,py::arg("group_velocity")=false,py::arg("group_rtol")=.001,py::arg("canonical_lower")=false,py::arg("continuation")=false,py::arg("anchor_stride")=4);
   m.def("bounds",[](Array h,Array vp,Array vs,Array rho,int wave,py::object low,py::object high){
     int B=h.shape(0),L=h.shape(1);py::array_t<double> result({B,2});
     const bool auto_low=low.is_none(),auto_hi=high.is_none();double given_low=auto_low?0.:low.cast<double>(),given_hi=auto_hi?0.:high.cast<double>();

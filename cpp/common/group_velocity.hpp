@@ -16,27 +16,9 @@ struct GroupResult {
   int evaluations=0;
 };
 
-MD_HD double group_shape(const Medium &m,double omega,double c,int &evaluations) {
-  ++evaluations;
-  return shape_evaluate(m,omega,c).g;
-}
-
-// lower/upper delimit the root's local neighborhood (neighbor midpoints when
-// available, clipped to the original search bounds). Never modify public roots.
-MD_HD GroupResult group_velocity(const Medium &source,double omega,double root,
-                                double lower,double upper,double rtol,
-                                double close_root_rtol) {
-  GroupResult result;
-  (void)close_root_rtol; // Callers flag known close-root pairs explicitly.
-  if(!isfinite(root)||!(root>0.)) {result.flags=GROUP_MISSING_ROOT;return result;}
-  if(!isfinite(omega)||!(omega>0.)||!isfinite(lower)||!isfinite(upper)) {
-    result.flags=GROUP_NONFINITE;return result;
-  }
-  if(!(lower>0.&&root>lower&&root<upper)) {result.flags=GROUP_POLISH_FAILED;return result;}
-  Medium m=source;
-  // Trace constants depend on omega. In particular the frequency stencil
-  // must not silently reuse ka/kb/gammk from the unperturbed trace.
-  m.ka=nullptr;m.kb=nullptr;m.gammk=nullptr;m.refinement=1;
+// A fixed-frequency polish may reuse that trace's precomputed layer coefficients.
+MD_HD double group_polish(const Medium &m,double omega,double root,double lower,
+                          double upper,int &evaluations) {
   double polished=NAN;
   double radius=2e-6*root;
   const double limit=fmin(.002*root,.9*fmin(root-lower,upper-root));
@@ -44,14 +26,45 @@ MD_HD GroupResult group_velocity(const Medium &source,double omega,double root,
     const double span=fmin(radius,limit),lo=root-span,hi=root+span;
     if(!(span>0.&&lo<root&&hi>root))break;
     const double fl=evaluate(m,omega,lo),fh=evaluate(m,omega,hi);
-    result.evaluations+=2;
+    evaluations+=2;
     if(isfinite(fl)&&isfinite(fh)&&((fl<0.)!=(fh<0.)||fl==0.||fh==0.)) {
-      polished=refine_root(m,omega,lo,hi,fl,fh,1e-11,result.evaluations);
+      polished=refine_root(m,omega,lo,hi,fl,fh,1e-11,evaluations);
       break;
     }
     if(span==limit)break;
     radius*=2.;
   }
+  return polished;
+}
+
+struct GroupSamples {double cp,cm,wp,wm;};
+struct ScalarGroupStencil {
+  Medium central,model;
+
+  MD_HD double polish(double omega,double c,double lo,double hi,int &evaluations) const {
+    return group_polish(central,omega,c,lo,hi,evaluations);
+  }
+  MD_HD GroupSamples sample(double omega,double c,double hc,double hw,int,int &evaluations) const {
+    evaluations+=4;
+    return {shape_evaluate(central,omega,c*MD_EXP(hc)).g,
+            shape_evaluate(central,omega,c*MD_EXP(-hc)).g,
+            shape_evaluate(model,omega*MD_EXP(hw),c).g,
+            shape_evaluate(model,omega*MD_EXP(-hw),c).g};
+  }
+};
+
+// lower/upper delimit the original root's isolating neighborhood. The scalar
+// and cooperative CUDA stencils feed the same Richardson and convergence tests.
+template<class Stencil>
+MD_HD GroupResult group_from_stencil(const Stencil &stencil,double omega,double root,
+                                    double lower,double upper,double rtol) {
+  GroupResult result;
+  if(!isfinite(root)||!(root>0.)) {result.flags=GROUP_MISSING_ROOT;return result;}
+  if(!isfinite(omega)||!(omega>0.)||!isfinite(lower)||!isfinite(upper)) {
+    result.flags=GROUP_NONFINITE;return result;
+  }
+  if(!(lower>0.&&root>lower&&root<upper)) {result.flags=GROUP_POLISH_FAILED;return result;}
+  const double polished=stencil.polish(omega,root,lower,upper,result.evaluations);
   if(!isfinite(polished)||!(polished>lower&&polished<upper)) {
     result.flags=GROUP_POLISH_FAILED;return result;
   }
@@ -61,17 +74,13 @@ MD_HD GroupResult group_velocity(const Medium &source,double omega,double root,
                                           log1p((upper-polished)/polished)));
   double hw=1e-3;
   if(!(hc>64.*DBL_EPSILON)) {result.flags=GROUP_DERIVATIVE_UNSTABLE;return result;}
-  double cp=group_shape(m,omega,polished*MD_EXP(hc),result.evaluations);
-  double cm=group_shape(m,omega,polished*MD_EXP(-hc),result.evaluations);
-  double wp=group_shape(m,omega*MD_EXP(hw),polished,result.evaluations);
-  double wm=group_shape(m,omega*MD_EXP(-hw),polished,result.evaluations);
+  auto coarse=stencil.sample(omega,polished,hc,hw,0,result.evaluations);
   double previous=NAN;
   unsigned failure=GROUP_DERIVATIVE_UNSTABLE;
   for(int iteration=0;iteration<6;++iteration) {
-    const double cp2=group_shape(m,omega,polished*MD_EXP(.5*hc),result.evaluations);
-    const double cm2=group_shape(m,omega,polished*MD_EXP(-.5*hc),result.evaluations);
-    const double wp2=group_shape(m,omega*MD_EXP(.5*hw),polished,result.evaluations);
-    const double wm2=group_shape(m,omega*MD_EXP(-.5*hw),polished,result.evaluations);
+    const auto fine=stencil.sample(omega,polished,.5*hc,.5*hw,iteration+1,result.evaluations);
+    const auto [cp,cm,wp,wm]=coarse;
+    const auto [cp2,cm2,wp2,wm2]=fine;
     if(!isfinite(cp)||!isfinite(cm)||!isfinite(wp)||!isfinite(wm)||
        !isfinite(cp2)||!isfinite(cm2)||!isfinite(wp2)||!isfinite(wm2)) {
       result.flags=GROUP_NONFINITE;return result;
@@ -96,10 +105,23 @@ MD_HD GroupResult group_velocity(const Medium &source,double omega,double root,
       }
       previous=u;failure=GROUP_DERIVATIVE_UNSTABLE;
     } else {failure=GROUP_ILL_CONDITIONED;previous=NAN;}
-    cp=cp2;cm=cm2;wp=wp2;wm=wm2;hc*=.5;hw*=.5;
+    coarse=fine;hc*=.5;hw*=.5;
     if(!(hc>64.*DBL_EPSILON))break;
   }
   result.flags=failure;
   return result;
+}
+// Only the central fixed-frequency evaluations may reuse prepared ka/kb/gammk.
+MD_HD GroupResult prepared_group_velocity(Medium central,double omega,double root,
+                                         double lower,double upper,double rtol) {
+  central.refinement=1;
+  Medium model=central;
+  model.ka=nullptr;model.kb=nullptr;model.gammk=nullptr;
+  return group_from_stencil(ScalarGroupStencil{central,model},omega,root,lower,upper,rtol);
+}
+MD_HD GroupResult group_velocity(Medium model,double omega,double root,double lower,
+                                double upper,double rtol,double /*close_root_rtol*/) {
+  model.ka=nullptr;model.kb=nullptr;model.gammk=nullptr;
+  return prepared_group_velocity(model,omega,root,lower,upper,rtol);
 }
 } // namespace md

@@ -4,10 +4,9 @@ RTX 5050 and A800 use the same FP32 sampler and parallel FP64 interval
 classification. The FP64 CPU solver uses comparisons to find the normalization
 scale in each Rayleigh layer.
 
-Adaptive searches default to `accuracy="auto"` with FP64 arithmetic. See the
-[methods guide](GROUP_CONTINUATION_0_5_0.md) for the optional group velocity and
-anchor continuation calculations. Continuation can cost more than independent
-search.
+Adaptive searches default to `accuracy="auto"` with FP64 arithmetic.
+The 0.6 development solver also chooses the frequency strategy per call.
+See the [API guide](API.md#group-velocity-and-frequency-continuation).
 
 > For 0.3.2 see [the fresh same-host comparison](SAME_HOST_0_3_2.md) and
 > [the fast-secular method report](SECULAR_FAST_0_3_2.md).

@@ -34,4 +34,23 @@ void evaluate_review_groups(const double *data, size_t size, md::ReviewTrace tra
   check(cudaMemcpy(out,result,modes*sizeof(*out),cudaMemcpyDeviceToHost));
 }
 
+namespace {
+__global__ void love_short_counts(const double *data,int rows,int layers,int *out) {
+  const int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if(i<rows) out[i]=md::review_love_count(data+static_cast<size_t>(i)*(3*layers+3),layers);
+}
+}
+
+void evaluate_love_short_counts(const double *data,int rows,int layers,int *out) {
+  const size_t count=static_cast<size_t>(rows)*(3*layers+3);
+  Buffer buffer;
+  check(cudaMalloc(&buffer.data,count*sizeof(double)+rows*sizeof(int)));
+  auto *packed=static_cast<double *>(buffer.data);
+  auto *result=reinterpret_cast<int *>(packed+count);
+  check(cudaMemcpy(packed,data,count*sizeof(double),cudaMemcpyHostToDevice));
+  love_short_counts<<<(rows+31)/32,32>>>(packed,rows,layers,result);
+  check(cudaGetLastError());
+  check(cudaMemcpy(out,result,rows*sizeof(int),cudaMemcpyDeviceToHost));
+}
+
 void bind_review_groups(pybind11::module_ &m) { register_review_groups(m); }

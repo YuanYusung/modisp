@@ -67,3 +67,24 @@ def test_review_recovers_pair_without_assigning_close_group_velocity(index):
         b = getattr(out, name)
         untouched = (out.continuity_flags[0] & int(flags.REPAIRED)) == 0
         assert a[..., untouched].tobytes() == b[..., untouched].tobytes(), name
+
+
+@pytest.mark.parametrize("strategy", ["independent", "anchor_continuation"])
+def test_shortest_period_rank_is_recovered_by_one_sided_review(strategy):
+    witness = FIXTURE.parents[2]/"docs/benchmarks/backend-0.4.0-witnesses-a800.npz"
+    if not witness.is_file():
+        pytest.skip("requires the archived A800 reference fixture")
+    with np.load(witness) as data:
+        rows = [np.flatnonzero((data["M06_R__model_index"] == i) &
+                               (data["M06_R__period_index"] == 0)).item() for i in (1193, 1914)]
+        model = [data["M06_R__"+k][rows] for k in FIELDS]
+        expected = data["M06_R__reference__phase_velocity"][rows, :5]
+    with np.load(FIXTURE) as data:
+        periods = data["periods"][:8]
+    with md.Solver(backend=BACKEND, frequency_strategy=strategy, group_velocity=True, threads=1) as solver:
+        out = solver(*model, periods[::-1], nmodes=5)
+    np.testing.assert_allclose(out.phase_velocity[:, :, -1], expected, rtol=2e-6, atol=3e-6)
+    flags = md.ContinuityFlag
+    required = int(flags.NO_BILATERAL | flags.ENVELOPE | flags.REVIEWED | flags.REPAIRED)
+    assert np.all((out.continuity_flags[:, -1] & required) == required)
+    assert np.all(out.group_velocity_flags[1, 1:3, -1] & int(md.GroupVelocityFlag.CLOSE_ROOT))

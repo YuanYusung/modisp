@@ -37,15 +37,35 @@ py::tuple continuity_screen(py::array_t<double, py::array::c_style> periods,
       const auto f=original(j);
       const auto l=original(j>0?j-1:j), r=original(j+1<Tn?j+1:j);
       const bool interior=bilateral && j>0 && j+1<Tn && md::continuation_log_step(p[r],p[l])<=.25;
+      const bool endpoint=bilateral && Tn>=3 && (j==0||j==Tn-1);
+      const auto near=endpoint?original(j==0?1:Tn-2):f;
+      const auto far=endpoint?original(j==0?2:Tn-3):f;
+      double step_ratio=0.;
+      if(endpoint && std::fabs(md::continuation_log_step(p[f],p[far]))<=.25){
+        const double next_step=md::continuation_log_step(p[near],p[far]);
+        if(next_step!=0.)step_ratio=md::continuation_log_step(p[f],p[near])/next_step;
+      }
+      // Two interior neighbors give a one-sided estimate at an endpoint.
+      // Limit extrapolation to two sampling intervals. A comparable reversal
+      // centered on the first neighbor is assessed by the bilateral check.
+      const bool extrapolate=step_ratio>0.&&step_ratio<=2.;
       for (py::ssize_t b=0;b<B;++b) {
         std::uint8_t flag=bilateral?8:0; // NO_BILATERAL until a mode has two finite neighbors.
-        if (interior || (bilateral && std::is_same_v<T,float> && K>1)) {
+        if (interior || extrapolate || (bilateral && std::is_same_v<T,float> && K>1)) {
           for (py::ssize_t k=0;k<K;++k) {
             const T *mode=v+(b*K+k)*Tn;
             if (interior && std::isfinite(mode[l]) && std::isfinite(mode[r])) {
               flag &= ~8u;
               if (!std::isfinite(mode[f]) || mode[f]<.95*std::min(mode[l],mode[r])
                                           || mode[f]>1.05*std::max(mode[l],mode[r])) flag |= 16;
+            }
+            if(extrapolate && std::isfinite(mode[f]) && std::isfinite(mode[near]) && std::isfinite(mode[far])){
+              const double step=step_ratio*(static_cast<double>(mode[near])-mode[far]);
+              const double projected=mode[near]+step;
+              const double jump=static_cast<double>(mode[f])-mode[near];
+              if(std::fabs(jump)>1.2*std::fabs(step) &&
+                 std::fabs(mode[f]-projected)>.03*std::max(std::fabs(projected),static_cast<double>(mode[f])))
+                flag |= 16;
             }
             if constexpr (std::is_same_v<T,float>) {
               if (k && std::isfinite(mode[f]) && std::isfinite(mode[f-Tn])) {

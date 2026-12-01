@@ -11,3 +11,11 @@ modisp 0.2.1 wheels with `tools/make_accuracy_fixtures.py` on 2026-10-28
 cases cover solid P-SV, surface-water/Scholte, Love and a 70-layer model.
 `manifest.json` records the source package/extension hashes and per-case hashes.
 No field observation or third-party model data is included.
+
+Some continuation tests use optional local Rayleigh regression fixtures.
+Put these files in this directory to run their corresponding tests.
+
+- `continuity_rayleigh.npz`
+- `continuation_fp32_aliases.npz`
+- `continuation_fp32_rayleigh_1411.npz`
+- `dispatch_fp32_sparse.npz`

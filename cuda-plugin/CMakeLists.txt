@@ -31,10 +31,11 @@ else()
   set(MD_CPP "${CMAKE_CURRENT_SOURCE_DIR}/cpp")
 endif()
 pybind11_add_module(_cuda ${MD_CPP}/cuda/bindings.cpp ${MD_CPP}/cuda/qe.cu
-  ${MD_CPP}/cuda/coarse_scan.cu ${MD_CPP}/cuda/refine.cu ${MD_CPP}/cuda/review_groups.cu)
+  ${MD_CPP}/cuda/coarse_scan.cu ${MD_CPP}/cuda/refine.cu ${MD_CPP}/cuda/review_groups.cu
+  ${MD_CPP}/cuda/phase_kernels.cu ${MD_CPP}/cuda/eigenfunctions.cu)
 target_include_directories(_cuda PRIVATE ${MD_CPP})
 target_link_libraries(_cuda PRIVATE CUDA::cudart_static)
-foreach(feature DENSITY_TABLE VALUE_CACHE MERGE ACTIVITY_QUEUE PREFIX_DENSE WARP_STATS TRACE_CONSTANTS)
+foreach(feature LOCAL_FP64_POLISH SORTED_AUDIT_PROBES COOPERATIVE_AUDIT DENSITY_TABLE VALUE_CACHE MERGE ACTIVITY_QUEUE PREFIX_DENSE WARP_STATS TRACE_CONSTANTS COOPERATIVE_ANCHORS)
   option(MD_${feature} "Enable ${feature}" ON)
   target_compile_definitions(_cuda PRIVATE MD_${feature}=$<BOOL:${MD_${feature}}>)
 endforeach()
